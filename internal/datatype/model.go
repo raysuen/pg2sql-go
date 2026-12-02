@@ -1,6 +1,8 @@
 // Author: raysuen
 package datatype
 
+import "encoding/binary"
+
 // ---------- 系统表行解析 ----------
 type AttrRow struct {
 	AttRelID     uint32
@@ -20,7 +22,13 @@ type AttrRow struct {
 	// 导出 DDL 里 IDENTITY 列退化成普通列、COLLATE 丢失。
 	AttIdentity  string
 	AttCollation uint32
-	TXmin        uint32
+	// AttHasMissing/AttMissingVal：PG11+ 快速默认值（pg_attribute.atthasmissing /
+	// attmissingval）。`ALTER TABLE ... ADD COLUMN c int DEFAULT 7` 不重写旧行，
+	// 旧行 natts 小于目录列数，c 的取值要靠 AttMissingVal 解出的元素补齐而非 NULL。
+	// AttMissingVal 为原始 anyarray varlena（含头）；金仓（PG9.6 内核）无此机制恒 nil。
+	AttHasMissing bool
+	AttMissingVal []byte
+	TXmin         uint32
 }
 
 // TypeDef：pg_type 行的关键字段（方案 C 动态发现）
@@ -204,4 +212,52 @@ const KB_EXTERNAL_SIZE = 18
 func VarlenaPayloadBytes(b []byte) []byte {
 	payload, _, _ := VarPayload(b)
 	return payload
+}
+
+// MissingElemFromArray 从 pg_attribute.attmissingval 的单元素 anyarray（原始
+// varlena，含头）中取出元素 datum（定长=裸字节，变长=完整 varlena 含头）。
+//
+// 数组磁盘布局：varlena 头(4) + ndim/dataoffset/elemtype(各4) + 每维 dim/lbound(各4)
+// + [null bitmap] + 数据区。无 NULL 时 dataoffset=0，数据区起点 =
+// MAXALIGN(sizeof(ArrayType)+8*ndim) = 24（含 4B 头），payload 内偏移恒为 20；
+// 该列 typalign='d'（数组类型统一 8 对齐），raw+24 必满足任何元素的标称对齐，
+// 元素不需要额外对齐填充。
+//
+// 强校验（1 维、dim=1、lbound=1、元素类型=列类型、无 NULL 位图），任何不符
+// 返回 nil——宁可该列输出 NULL，也不输出错值。
+func MissingElemFromArray(raw []byte, typOID uint32, attLen int) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	kind, _, _, _ := VarlenaParse(raw, 0)
+	if kind != VARLENA_1B && kind != VARLENA_4B && kind != VARLENA_4BC {
+		return nil
+	}
+	payload := VarlenaPayloadBytes(raw)
+	if len(payload) < 20 {
+		return nil
+	}
+	ndim := int(int32(binary.LittleEndian.Uint32(payload[0:])))
+	dataoff := binary.LittleEndian.Uint32(payload[4:])
+	elemType := binary.LittleEndian.Uint32(payload[8:])
+	dim := int(int32(binary.LittleEndian.Uint32(payload[12:])))
+	lbound := int(int32(binary.LittleEndian.Uint32(payload[16:])))
+	if ndim != 1 || dim != 1 || lbound != 1 || elemType != typOID || dataoff != 0 {
+		return nil
+	}
+	pos := 20
+	if attLen == -1 {
+		k, total, _, _ := VarlenaParse(payload, pos)
+		if k == "" || pos+total > len(payload) {
+			return nil
+		}
+		return append([]byte(nil), payload[pos:pos+total]...)
+	}
+	if attLen <= 0 {
+		return nil
+	}
+	if pos+attLen > len(payload) {
+		return nil
+	}
+	return append([]byte(nil), payload[pos:pos+attLen]...)
 }

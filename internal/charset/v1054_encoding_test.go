@@ -102,3 +102,71 @@ func TestV1054EncodingMajorityConflict(t *testing.T) {
 		t.Fatalf("矛盾页投票结果 = %q，期望空（保守不改）", got)
 	}
 }
+
+// 未实现解码的多字节编码只允许纯 ASCII 直通；其余字节必须按承诺整体转为
+// \x hex，尤其不能因为字节恰好构成合法 UTF-8 就直接放行。
+func TestDecodeBytesUnsupportedEncodingASCIIOnly(t *testing.T) {
+	encodings := []string{
+		"euc-jp", "euc-kr", "euc-tw", "euc-jis-2004", "mule-internal",
+		"sjis", "big5", "uhc", "johab", "shift-jis-2004",
+		"MULE_INTERNAL", "shift_jis_2004", // 下划线别名也应走同一契约
+	}
+	tests := []struct {
+		name string
+		raw  []byte
+		want string
+	}{
+		{name: "empty", raw: nil, want: ""},
+		{name: "ascii", raw: []byte("plain ASCII\t"), want: "plain ASCII\t"},
+		{name: "valid UTF-8 high bytes", raw: []byte("é"), want: `\xc3a9`},
+		{name: "mixed ASCII and valid UTF-8", raw: []byte{'A', 0xC3, 0xA9, 'B'}, want: `\x41c3a942`},
+		{name: "invalid UTF-8", raw: []byte{0x81}, want: `\x81`},
+		{name: "SJIS bytes", raw: []byte{0x93, 0xFA}, want: `\x93fa`},
+	}
+	for _, enc := range encodings {
+		t.Run(enc, func(t *testing.T) {
+			previous := CurTextEncoding()
+			SetTextEncoding(enc)
+			t.Cleanup(func() { SetTextEncoding(previous) })
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					if got := DecodeBytes(tt.raw); got != tt.want {
+						t.Fatalf("DecodeBytes(%x) = %q, want %q", tt.raw, got, tt.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// 非法 UTF-8 候选只能吞掉首字节并重同步，不能跳过候选长度内随后出现的
+// 合法序列。E0 C3 A9 中 E0 是非法候选，C3 A9 则必须计为合法序列。
+func TestUTF8SeqStatsResyncAfterInvalidCandidate(t *testing.T) {
+	tests := []struct {
+		name  string
+		buf   []byte
+		valid int
+		total int
+		seq   int
+	}{
+		{name: "invalid E0 before valid two-byte", buf: []byte{0xE0, 0xC3, 0xA9}, valid: 1, total: 2, seq: 1},
+		{name: "two valid sequences after invalid candidate", buf: []byte{0xE0, 0xC3, 0xA9, 0xE4, 0xB8, 0xAD}, valid: 2, total: 3, seq: 2},
+		{name: "invalid C2 before valid two-byte", buf: []byte{0xC2, 0xC3, 0xA9}, valid: 1, total: 2, seq: 1},
+		{name: "invalid F0 before valid two-byte", buf: []byte{0xF0, 0xC3, 0xA9}, valid: 1, total: 2, seq: 1},
+		{name: "ASCII interrupts candidate", buf: []byte{0xC3, 'A', 0xC3, 0xA9}, valid: 1, total: 2, seq: 1},
+		{name: "E0 overlong boundary", buf: []byte{0xE0, 0x80, 0xA9, 0xC3, 0xA9}, valid: 1, total: 2, seq: 1},
+		{name: "ED surrogate boundary", buf: []byte{0xED, 0xA0, 0x80, 0xC3, 0xA9}, valid: 1, total: 2, seq: 1},
+		{name: "F0 overlong boundary", buf: []byte{0xF0, 0x8F, 0xBF, 0xBF, 0xC3, 0xA9}, valid: 1, total: 2, seq: 1},
+		{name: "F4 above Unicode boundary", buf: []byte{0xF4, 0x90, 0x80, 0x80, 0xC3, 0xA9}, valid: 1, total: 2, seq: 1},
+		{name: "valid UTF-8 boundaries", buf: []byte{0xE0, 0xA0, 0x80, 0xED, 0x9F, 0xBF, 0xF0, 0x90, 0x80, 0x80, 0xF4, 0x8F, 0xBF, 0xBF}, valid: 4, total: 4, seq: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			valid, total, seq := utf8SeqStats(tt.buf)
+			if valid != tt.valid || total != tt.total || seq != tt.seq {
+				t.Fatalf("utf8SeqStats(%x) = (%d, %d, %d), want (%d, %d, %d)",
+					tt.buf, valid, total, seq, tt.valid, tt.total, tt.seq)
+			}
+		})
+	}
+}

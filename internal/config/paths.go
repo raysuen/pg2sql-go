@@ -152,7 +152,7 @@ func ResolveTableFilePath(o *Options, dbDir string, relfilenode uint32, tablespa
 		return ""
 	}
 	tsRoot := filepath.Join(root, "pg_tblspc")
-	if isKingbaseDatadir(root) {
+	if IsKingbaseDatadir(root) {
 		tsRoot = filepath.Join(root, "sys_tblspc")
 	}
 	tsDir := filepath.Join(tsRoot, strconv.FormatUint(uint64(tablespace), 10))
@@ -188,10 +188,13 @@ func ResolveTableFilePath(o *Options, dbDir string, relfilenode uint32, tablespa
 	return ""
 }
 
-// isKingbaseDatadir：判断数据根是否金仓（V8/V9 用 SYS_VERSION 标记，
-// PG 用 PG_VERSION）。与 catalog.IsKingbaseDatadir 判定口径一致，
-// 此处内置一份以避免 config 反向依赖 catalog。
-func isKingbaseDatadir(datadir string) bool {
+// IsKingbaseDatadir：判断数据根是否金仓（V8/V9 用 SYS_VERSION 标记，
+// PG 用 PG_VERSION）。
+//
+// v1.4.2（审计冗余）：此前 config 与 catalog 各存一份完全相同实现，判定口径容易
+// 漂移。现以本函数为唯一实现，catalog.IsKingbaseDatadir 直接转调（catalog→config
+// 单向依赖，无环）。
+func IsKingbaseDatadir(datadir string) bool {
 	d, _ := filepath.Abs(datadir)
 	for range 6 {
 		if _, err := os.Stat(filepath.Join(d, "SYS_VERSION")); err == nil {

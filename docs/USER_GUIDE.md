@@ -1,4 +1,4 @@
-# pg2sql 用户手册 v1.2.29
+# pg2sql 用户手册 v1.4.5
 
 > PostgreSQL / KingbaseES 堆文件离线解析导出工具（Go 版）
 > 作者：raysuen · License：MIT
@@ -256,6 +256,8 @@ pg2sql /pgdata/base/16384/16391 --sql --only-deleted # 只导出死行（审计�
 > ```
 >
 > 即注释只是**提示**，后面的 INSERT 并未被注释掉。因此审计输出直接 `psql -f` 回灌会把逻辑已删除的行**重新插入**；若只想看不想导，请自行过滤 `-- DELETED` / `-- SUSPECTED_DELETED` 行。
+
+> **格式限制（v1.2.30 补充说明）**：删除行标记（`-- DELETED` / `-- SUSPECTED_DELETED` 注释）**仅 SQL 格式能承载**。`--text` / `--csv` / `--data`（二进制 COPY）格式没有行级注释通道，审计旗标下删除行将**不带任何标记**作为普通数据行混入产物（解析期会输出 stderr 提示）。因此：含死行的 text/csv 产物直接回灌会静默多插死行——审计场景请优先使用 `--sql --deleted`，或以 `--count --deleted` 的拆分计数对账（`-- 总行数: N（含已删除 D）` / `-- 已删除行数: D`）。
 >
 > 与 `--batch-rows` 组合时，删除行会**打断批组**单独成条（保证多值 INSERT 语法不被破坏）；该行为在 v1.2.11 前对"疑似删除"标记有缺陷（产出非法 SQL），现已修复。
 
@@ -289,6 +291,8 @@ pg2sql /pgdata/base/16384/16391 --sql --only-deleted # 只导出死行（审计�
 | 3 | SUB_COMMITTED | 等同 COMMITTED |
 
 hint 完整的元组**完全不查 CLOG**，所以常规库加不加结果相同。
+
+> **v1.3.0 新增 multixact 彻底判定**：xmax 为 multixact（`HEAP_XMAX_IS_MULTI`，典型成因是行被 FOR KEY SHARE 等锁持有期间另一事务更新）的元组，此前按「IS_MULTI 且无 LOCK_ONLY 即判删」的启发式处理——updater（更新成员）未提交即宕机时会把活行判删。现随 `--clog` 离线解析 `pg_multixact`（金仓 `sys_multixact`）的 offsets/members 找到 updater 成员并查其 CLOG 状态：纯锁 multi → 行活；updater 已提交 → 行删；updater 已回滚 → 行活；不可判 → 主导出按活（审计场景计为死行候选）。成员文件与 CLOG 同为延迟落盘，**同样需要先 CHECKPOINT**；实例最新一个 multi 的成员数从 `pg_control` 的 nextMultiOffset 兜底推导，pg_control 不可读时回退旧启发式（判删）。导出收尾会输出 multixact 复核统计（解析数/纯锁/updater 提交·回滚·不可判/成员不可解析）。
 
 **使用前提（重要）**
 
@@ -1093,6 +1097,7 @@ pg2sql --datadir /pgdata --db-oid 16384 --table-name public.t_enc --sql --enckey
 
 - 密钥 = `ENCRYPTED BY` 字符串 + `0x00` 填 16B（超长截前 16B）；数据页 `offset 0-63` 页头明文、`offset 64` 起 SM4-ECB。
 - **v1.2.25 起自动使用关系级密钥**（推荐）：只要钱包目录可读（`--wallet-dir` 或自动探测 `<PGDATA>/.wallet`），工具会按每个关系的 `<relfilenode>_enc` 解出该关系自己的密钥——**主表与 TOAST 各用各的**，无需再手工确认 TOAST 是否同密钥。`--enckey` 仅在 `_enc` 缺失（例如只拷了数据文件）时作为回退。
+- **v1.2.30 起明确密钥优先级**：钱包自动发现**优先于 `--enckey`**。即数据目录带可读钱包时，即使显式传入的 `--enckey` 与表真实密钥不一致（或传错值），只要钱包能解出关系密钥，导出仍会以钱包解密**成功进行**（v1.2.25+ 一直如此，本版补文档与告警语义说明）。若希望强制使用 `--enckey` 校验密钥正确性，请将数据目录拷贝为不含 `.wallet` 的副本后再导出；传错 `--enckey` 且钱包缺失时，工具会因密钥不正确报错退出而非产出乱码。
 - 若加密表的外置列（大字段）在旧版本中导出为 NULL，本版用钱包目录重跑即可恢复。
 
 ### 8.1.1 关系级密钥链（v1.2.25，无需口令/无需实例运行）
@@ -1195,23 +1200,37 @@ v1.0.39 起发布**免费版**与 **TDE 付费版**两个二进制系列（编�
 
 | 维度 | 免费版 `pg2sql` | TDE 版（版本号带 `(TDE)`） |
 |---|---|---|
-| 构建 | `go build .` | `go build -tags tde .` |
+| 构建 | `go build ./cmd/pg2sql` | `go build -tags tde ./cmd/pg2sql` |
 | `--enckey` / `--wallet-password` / `--wallet-dir` | 不识别（报错提示 TDE 版） | 完整支持 |
 | 二进制内 TDE 代码 | 编译期剔除（strings 0 命中） | 含 SM4-ECB/SM3 国密实现 |
-| `--version` / `--help` | `pg2sql 1.0.39` / 无 TDE 参数 | `pg2sql 1.0.39 (TDE)` / 含 3 个 TDE 参数 |
+| `--version` / `--help` | `pg2sql 1.4.5` / 无 TDE 参数 | `pg2sql 1.4.5 (TDE)` / 含 3 个 TDE 参数 |
 
 - 发布包命名：免费版 `pg2sql-<版本>-<平台>/`，TDE 版 `pg2sql-<版本>-tde-<平台>/`（解压结构均为 `二进制 + docs/USER_GUIDE.md`）。
-- 源码包：免费版源码不含 `tde/` 目录（`go build` 直接可编）；TDE 版源码含 `tde/` 目录（`go build -tags tde`）。
+- 源码包：免费版源码不含 `tde/` 目录（`go build ./cmd/pg2sql` 直接可编）；TDE 版源码含 `tde/` 目录（`go build -tags tde ./cmd/pg2sql`）。
 - 选择建议：仅需常规离线导出选免费版；需要金仓 TDE 透明加密离线解密（生产加密库宕机救援）选 TDE 版。
 
 ---
 
-*本手册对应 v1.2.29；每次版本变更随 README 更新记录同步。*
+*本手册对应 v1.4.5；每次版本变更随 README 更新记录同步。*
 
 ---
 
-## 更新日志（v1.0.43 - v1.2.29）
+## 更新日志（v1.0.43 - v1.4.5）
 
+- **v1.4.5**：**第八~十一轮深度审计修复版（补丁 +0.0.1）**。① 逆向解析：nextval 强转剥离与外联 adbin、name/`"char"` 单字节类型、一元 +/- 优先级、自定义算符括号与 OF/CLOSING、NaN/Infinity 字面量、time 24:00、userSchema 过滤；tsvector 词素与 xml 按库编码；短 datum 统一记账（`\x` hex + 告警）、pglz、TOAST 索引 I/O 留痕、t_hoff、删列；`--fields` 尾列截断、import 角色/表排序、setconfig text[] 对齐。② 自定义 range/multirange 完整支持：pg_range 目录动态读取、动态解码器注册、SQL 输出与 DDL 闭包（SUBTYPE_DIFF/CANONICAL）。③ bpchar 恢复保留 typmod 填充空格（PG12/PG16/PG18 实库 COPY 取证，纠正第九轮误裁，标量与数组行为一致）；aclitem PG16+ 16B/typalign='d' 注释更正（行为按目录实测）。④ 大对象非末页恒整块 LOBLKSIZE 校验、角色 text[] 元素 4 字节对齐。以 60 组全版本全功能 Docker 回归闭合（50 PASS / 10 BLOCKED / 0 FAIL，见 regression/final-report.md）；重打 free/TDE × x86_64/aarch64/src 六包。free/TDE 测试、race、vet、gofmt 全绿。
+
+- **v1.4.4**：**审计修复与全版本回归闭合版（补丁 +0.0.1）**。含七轮深度审计的数据导出链路修复（输出/源数据保护、分区与 CLOG/TOAST 语义、快速默认值、大对象与角色编码、报告与导入脚本守卫等），并以 60 组全版本全功能 Docker 回归闭合（50 PASS / 10 BLOCKED / 0 FAIL，明细见 regression/）；重打 free/TDE × x86_64/aarch64/src 六包。free/TDE、race、vet、gofmt 全绿。
+
+- **v1.4.3**：**1.4.1 修复版与 1.4.2 上游合并版（补丁 +0.0.1）**。完整保留双方修复与测试；重点包括 checked TDE 失败关闭、主表/TOAST 独立密钥、大对象完整性、multixact 可见性、TOAST 续段重组、有序字段投影、CTID 1 基、系统目录 I/O 留痕、报告路径与 datadir 守卫、表达式/DDL 保真、编码健壮性、原子输出和导入脚本变量安全。free/TDE、race、vet、gofmt 与 Linux/Windows 交叉构建全部通过。
+
+- **v1.4.2**：**审计修复版**。补报告路径 SameFile/datadir 守卫、`--fields` 有序投影与 `copy_columns`、CTID offnum 1 基、系统目录 I/O 错误披露、表达式优先级/结合性与引号、DDL-only 与结构化报告、辅助产物原子写、未实现编码 ASCII-only 直通和非法 UTF-8 重同步。
+
+- **v1.4.1**：**页大小与解码健壮性修复（八审）**。CLOG 段大小按 32×BLCKSZ 缩放（16K/32K 下 xid≥2^20 不再段号/偏移错位、不再截断读）；multixact 页大小对齐 8K/16K/32K；动态解码器（域/自定义 base 类型）补定长预检防 panic；catalog-json 往返持久化 OID（分区父表不再 0 行）；单叶多级分区补全祖先链 DDL；DDL 常量反解补 json/jsonb/interval/money 并修 interval 外联误判；standalone `--full-schema/--large-objects/--roles` 组合全部执行；`--roles` 补编码探测、`lo_page_dup` 纳入完整性判定、分区子表 DDL 补 schema 前缀。全矩阵 24 组（PG17.12 × 8/16/32K；金仓 V9R1 × oracle/pg/mysql/sqlserver × 8/16/32K；V8R6 × oracle/pg/mysql × 8/16/32K）全 PASS。
+
+- **v1.4.0**：**DDL 保真度专项（六审 N1-N8 + 七审三处补修）**。分区子表克隆 UNIQUE/EXCLUDE 去重；full-schema 外键去重；CHECK 约束重建（conbin 反解，失败降级告警并进 verdict；full-schema 路径同步补齐反解能力）；meta.json 往返保真（PARTITION BY/IDENTITY/COLLATE）；普通索引 opclass 输出；序列 OWNED BY + 空表 setval 修正（降级告警改追加式防覆盖）；EXCLUDE 操作符限定（附带修复 BuildOperatorMap 每元组重扫 pg_namespace 的性能回归，批量 DDL 生成提速约 6 倍）；PG12/13 COLLATE 全静默丢失修复（attinhcount 布局实测修正）。
+
+- **v1.3.0**：**五轮审计修复（默认模式语义归一 + multixact 彻底方案）**。① 默认模式归一化 `o.SQL=true`：修复分区父表默认模式静默产出空壳文件（68B）、删除行格式提示误报、默认模式缺序列同步三处不一致（纯 `--ddl`/`--count` 不受影响）；② multixact 彻底方案：`--clog` 下离线解析 `pg_multixact`/`sys_multixact` 找 updater 成员查 CLOG（纯锁→活 / updater 已提交→删 / 已回滚→活 / 不可判→保守按活），修复「updater 未提交即宕机」丢活行（见第 4.2.0 节）；③ `--catalog-json` 内置标量类型表补 30 项 + meta.json 持久化 `type_names`（不再落 `oid:N` 占位）；④ 金仓 6 个日期 OID 短读守卫（不再 panic）；⑤ IANA 时区兜底表单位统一（Kolkata/Kathmandu 不再被放大 3600 倍）；⑥ 清理三处死赋值。
+- **v1.2.30**：**复审问题修复（count 审计口径正名 + 非 SQL 审计警告）**。`--count --deleted` 输出 `-- 总行数: N（含已删除 D）`、`--count --only-deleted` 输出 `-- 已删除行数: N`（不再把死行数标成总行数）；`--text/--csv/--data` 格式与 `--deleted/--only-deleted` 组合时输出 stderr 提示（删除行不带标记混入产物）；`skipped_filtered` 补 `partition_parent`/`partition_no_leaf`；手册补钱包自动发现优先于 `--enckey` 的密钥优先级说明。
 - **v1.2.29**：**二次审计复核修复（multixact 残留误判 + 校验收窄回归）**。multixact 旧版本判定：`IS_MULTI` 且 `LOCK_ONLY` 未置（含 NoKeyUpdate updater 的 multixact，如 FK `FOR KEY SHARE` 锁定期间非键列 UPDATE 的旧版本）现按已删处理，此前被当活行导出；`--ddl --sql --deleted` 恢复合法（纯 `--ddl --deleted` 仍拒绝——需搭配 `--sql`/`--data`/`--text` 数据格式）；纯 `--deleted` 多表路径报错文案给出正确写法；`report.json` 新增 `skipped_filtered`（视图/序列/系统表等按设计不导的对象单独计数）。
 - **v1.2.28**：**第三方审计 17 项缺陷修复（数据正确性专项）**。P1 五项：multixact 删行误判活行（KEYS_UPDATED 位域测错，`--deleted`/`--only-deleted` 漏删行）；multirange/range 边界对齐三连（int8/ts/tstz multirange 整列退化 `\x`、nummultirange 短 numeric 相邻错位、range 上界缺对齐——经 PG18 实机字节 fixture 逐字节验证）；`--catalog-json` 内置数组类型名表 17 处错误 + 44 项缺失（1027 应为 polygon[] 却写 timestamptz[] 等）。P2 七项：bit/varbit 无长度生成 `varbit(-1)`；`--count` 纳入互斥校验；`--ddl --deleted` 组合拒绝；`--fields` 全不命中报错中止；大对象 OID 全非法拒绝导出；零页段索引错位修复；过滤后任务集为空判 fail。P3 四项：timetz 时区秒输出、tsvector 反斜杠转义、TOAST 指针 >100MB 不再静默变 NULL、页大小探测下界修正。全部修复经 PG18 实机 fixture + 金仓离线导出逐字节对拍验证，普通导出路径与 v1.2.27 产物零漂移。
 

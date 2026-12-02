@@ -496,12 +496,19 @@ type ReportSummary struct {
 	// shared_catalog/relkind/no_storage——视图、序列、系统表等"按设计不导"的
 	// 对象）单列披露，避免与"该导没导的表"混在一个数里。verdict 仍按
 	// TablesSkipped 全量口径（与 filterOnlySkips/审计 #13 判定耦合，勿改）。
-	SkippedFiltered  int   `json:"skipped_filtered,omitempty"`
-	TablesFailed     int   `json:"tables_failed"`
-	RowsExported     int64 `json:"rows_exported"`
-	RowsEstimate     int64 `json:"rows_estimate,omitempty"`
-	TablesRowsShort  int   `json:"tables_rows_under"`
-	TablesPagesShort int   `json:"tables_pages_short"`
+	SkippedFiltered int `json:"skipped_filtered,omitempty"`
+	// SkippedNonTable：非表对象的跳过条目（当前离线仅 lo_page_dup 重复页大对象）。
+	// 单独成字段，避免混进 tables_skipped 把"少导几个大对象"和"少导几张表"糊成一个数。
+	SkippedNonTable     int   `json:"skipped_non_table,omitempty"`
+	ValueDecodeDegraded int   `json:"value_decode_degraded,omitempty"`
+	FunctionsIncomplete int   `json:"functions_incomplete,omitempty"`
+	TablesFailed        int   `json:"tables_failed"`
+	RowsExported        int64 `json:"rows_exported"`
+	RowsEstimate        int64 `json:"rows_estimate,omitempty"`
+	TablesRowsShort     int   `json:"tables_rows_under"`
+	TablesPagesShort    int   `json:"tables_pages_short"`
+	TablesUnanalyzed    int   `json:"tables_unanalyzed,omitempty"`
+	TablesNoPageStats   int   `json:"tables_no_page_stats,omitempty"`
 	// v1.2.20：存在"打不开的段文件"的表数（见 exports[].segments_unreadable）。
 	// 段打不开 = 该段全部页静默消失，与 trunc_rows 同属"导出成功但数据丢失"，
 	// 判定必须 fail（不能再只靠 stderr 告警）。
@@ -525,6 +532,9 @@ type ReportSummary struct {
 	// 单独成字段而不是混进 tables_skipped：域不是表，"跳过 N 张表"里算进域会让
 	// 报告口径失真（用户会去表清单里找那多出来的一个）。
 	DomainsUnresolved int `json:"domains_unresolved,omitempty"`
+	// auxiliaryExported 仅用于 BuildVerdict 的非空判定，不改变 report.json 的
+	// 公开汇总结构：角色/大对象/Schema 等辅助产物成功时不应被误判为“零对象”。
+	auxiliaryExported int
 }
 
 // RelKindDomain：pg_class.relkind 'd' = 域类型。
@@ -550,8 +560,21 @@ func BuildSummary(entries []ExportReportEntry, skips []SkipEntry, types []TypeCo
 	// 糊成一个数。
 	domains := 0
 	for _, sk := range skips {
+		// v1.4.1：大对象重复页（lo_page_dup）不是表对象，单列 skipped_non_table，
+		// 不再计入 tables_skipped。
+		if isLargeObjectSkip(sk) || sk.Reason == "virtual_generated_unresolved" || sk.Reason == "value_decode_degraded" {
+			s.SkippedNonTable++
+			if sk.Reason == "value_decode_degraded" {
+				s.ValueDecodeDegraded++
+			}
+			continue
+		}
 		if sk.RelKind == RelKindDomain {
 			domains++
+			continue
+		}
+		if sk.RelKind == "f" {
+			s.FunctionsIncomplete++
 			continue
 		}
 		// v1.2.29：过滤类原因单独披露（TablesSkipped 口径不变，verdict 耦合见
@@ -563,12 +586,18 @@ func BuildSummary(entries []ExportReportEntry, skips []SkipEntry, types []TypeCo
 	}
 	s.DomainsUnresolved = domains
 	for _, e := range entries {
-		s.TablesTotal++
+		auxiliary := isAuxiliaryReportTable(e.Table)
 		if e.Error != "" {
 			s.TablesFailed++
+		} else if auxiliary {
+			s.auxiliaryExported++
+		} else {
+			s.TablesTotal++
 		}
-		s.RowsExported += e.Rows
-		s.RowsEstimate += e.RowsEstimate
+		if !auxiliary {
+			s.RowsExported += e.Rows
+			s.RowsEstimate += e.RowsEstimate
+		}
 		s.BadBlocks += e.BadBlocks
 		if IsSystemSchemaTable(e.Table) {
 			s.BadBlocksSystem += e.BadBlocks
@@ -581,9 +610,13 @@ func BuildSummary(entries []ExportReportEntry, skips []SkipEntry, types []TypeCo
 		switch e.RowsCheck {
 		case "under":
 			s.TablesRowsShort++
+		case "unanalyzed":
+			s.TablesUnanalyzed++
 		}
 		if e.PagesCheck == "short" {
 			s.TablesPagesShort++
+		} else if e.PagesCheck == "nostats" {
+			s.TablesNoPageStats++
 		}
 		if len(e.SegmentsUnreadable) > 0 {
 			s.TablesSegUnread++
@@ -595,16 +628,32 @@ func BuildSummary(entries []ExportReportEntry, skips []SkipEntry, types []TypeCo
 	return s
 }
 
+func isAuxiliaryReportTable(table string) bool {
+	switch table {
+	case "pg_catalog.schema_objects", "pg_catalog.large_objects", "pg_catalog.pg_authid":
+		return true
+	}
+	return false
+}
+
+func isLargeObjectSkip(sk SkipEntry) bool {
+	return strings.HasPrefix(sk.Table, "large_object.") || strings.HasPrefix(sk.Reason, "lo_")
+}
+
 // filterOnlySkips：skips 是否全部为过滤类/结构性原因（不含 named_missing、
 // partition_bound_unresolved、domain_default_unresolved 等有独立判定的原因）。
 // v1.2.28（审计 #13）配套：用于"任务集为空但全是过滤跳过"的 fail 判定。
 // isFilteredSkipReason：过滤类跳过原因（视图/序列/系统表等"按设计不导"的对象）。
-// 与 filterOnlySkips 的口径不同：这里只收"结构性过滤"（对象类型/所属库表天然
-// 不导出），partition_parent/partition_no_leaf 属于批量展开的结构性跳过、
-// named_missing 属于用户点名未命中，都不算。
+// 与 filterOnlySkips 的口径保持一致：BuildVerdict 的"全过滤跳过 → fail"判定
+// （filterOnlySkips）把 partition_parent/partition_no_leaf 也当过滤类（排除法，
+// 不在 named_missing 等有独立判定的名单内即视为过滤类），report.json 的
+// skipped_filtered 披露字段须与该口径对齐——v1.2.29 首版漏了这两项，导致
+// 纯分区展开场景下 skipped_filtered 与 fail 文案里的"过滤类"计数不一致。
+// named_missing 属于用户点名未命中，两边都排除。
 func isFilteredSkipReason(reason string) bool {
 	switch reason {
-	case "schema_filter", "system_schema", "shared_catalog", "relkind", "no_storage":
+	case "schema_filter", "system_schema", "shared_catalog", "relkind", "no_storage",
+		"partition_parent", "partition_no_leaf":
 		return true
 	}
 	return false
@@ -612,8 +661,13 @@ func isFilteredSkipReason(reason string) bool {
 
 func filterOnlySkips(skips []SkipEntry) bool {
 	for _, sk := range skips {
+		if isLargeObjectSkip(sk) {
+			return false
+		}
 		switch sk.Reason {
-		case "named_missing", "partition_bound_unresolved", "domain_default_unresolved":
+		case "named_missing", "partition_bound_unresolved", "domain_default_unresolved", "check_constraint_undecoded", "sys_catalog_io_error", "virtual_generated_unresolved", "value_decode_degraded",
+			"proc_signature_unresolved", "proc_kind_unsupported", "proc_config_unresolved", "proc_arg_default_unresolved",
+			"trigger_args_unresolved", "trigger_update_of_unresolved", "trigger_when_unresolved", "fk_definition_unresolved":
 			return false
 		}
 	}
@@ -630,14 +684,16 @@ func BuildVerdict(s ReportSummary, db *DbState, types []TypeCoverage, skips []Sk
 		}
 		v.Reasons = append(v.Reasons, fmt.Sprintf(f, a...))
 	}
-	if s.TablesTotal == 0 && s.TablesSkipped == 0 && s.TablesFailed == 0 && s.DomainsUnresolved == 0 {
+	if s.TablesTotal == 0 && s.auxiliaryExported == 0 && s.TablesSkipped == 0 && s.TablesFailed == 0 && s.DomainsUnresolved == 0 && s.SkippedNonTable == 0 {
 		// 什么都没发现 = 目标目录/表名错了，不能报"通过"（旧行为：0 表 0 行 → ok，
 		// 与"静默不完整"同源，现场最容易漏）
 		// v1.2.18：DomainsUnresolved 也参与判空 —— 目录里只有域没有表时，
 		// 上面的 NewSummary 拆分让 TablesSkipped 变 0，若不加这一项会被误报成
 		// "未发现任何可导出对象"（真实现场：只建了域还没建表）。
+		// v1.4.2：成功的角色/大对象/Schema 辅助产物也参与非空判定，但失败
+		// 条目只计入 TablesFailed，不能充当成功产物。
 		fail("未发现任何可导出对象（检查位置参数/--datadir+--db-oid、--schema、--table-name 是否正确）")
-	} else if s.TablesTotal == 0 && s.TablesFailed == 0 && s.TablesSkipped > 0 && filterOnlySkips(skips) {
+	} else if s.TablesTotal == 0 && s.auxiliaryExported == 0 && s.TablesFailed == 0 && s.TablesSkipped > 0 && filterOnlySkips(skips) {
 		// v1.2.28 修复（审计 #13）：过滤类跳过（schema_filter/system_schema/
 		// shared_catalog/partition_parent/partition_no_leaf）只进 skipped[] 备查、
 		// 不拉判定级别。--schema 写错时任务集为空但 TablesSkipped 很大，旧保护
@@ -648,6 +704,13 @@ func BuildVerdict(s ReportSummary, db *DbState, types []TypeCoverage, skips []Sk
 	}
 	if s.TablesFailed > 0 {
 		fail("%d 张表导出失败（见 exports[].error）", s.TablesFailed)
+	}
+	// v1.4.3（五审 P1-1）：分区父表的子分区数据文件缺失是真实数据损失，
+	// 不能混在"过滤类跳过"里只靠空集分支的泛化文案（旧理由误标为用户过滤条件问题）。
+	for _, sk := range skips {
+		if sk.Reason == "partition_child_missing" {
+			fail("分区子表数据缺失（%s：%s），该子树的子分区数据未导出", sk.Table, sk.Detail)
+		}
 	}
 	if userBad := s.BadBlocks - s.BadBlocksSystem; userBad > 0 {
 		fail("检出 %d 个损坏数据块（见 exports[].bad_pages）", userBad)
@@ -678,6 +741,9 @@ func BuildVerdict(s ReportSummary, db *DbState, types []TypeCoverage, skips []Sk
 	if s.TablesRowsShort > 0 {
 		warn("%d 张表导出行数明显低于 reltuples 估计（可能含大量死元组，也可能少导）", s.TablesRowsShort)
 	}
+	if s.TablesUnanalyzed > 0 || s.TablesNoPageStats > 0 {
+		warn("%d 张表缺少 reltuples 分析统计、%d 张表缺少 relpages 页统计，无法独立核验行数/页数完整性", s.TablesUnanalyzed, s.TablesNoPageStats)
+	}
 	if s.UnknownTypes > 0 {
 		warn("%d 种类型的值按文本/hex 退化输出（字节可逆，文本形态可能与源库不同）", s.UnknownTypes)
 	}
@@ -690,6 +756,8 @@ func BuildVerdict(s ReportSummary, db *DbState, types []TypeCoverage, skips []Sk
 		default:
 			warn("快照来源状态为 %s，磁盘数据可能未达一致点", db.State)
 		}
+	} else {
+		warn("未获得 pg_control/sys_control 状态证据，无法确认快照一致性")
 	}
 	if len(skips) > 0 {
 		// 只有"用户点名要的表却没找到"才是异常；索引/视图/序列/系统对象/分区父表
@@ -697,7 +765,25 @@ func BuildVerdict(s ReportSummary, db *DbState, types []TypeCoverage, skips []Sk
 		missing := 0
 		partBound := 0
 		domDefault := 0
+		ckUndecoded := 0
+		largeObjects := 0
+		sysIO := 0
+		procSignature := 0
+		procKind := 0
+		procConfig := 0
+		procDefaults := 0
+		virtualGenerated := 0
+		decodeDegraded := 0
+		triggerArgs := 0
+		triggerUpdateOf := 0
+		triggerWhen := 0
+		foreignKeyUnresolved := 0
+		fkDefinition := 0
 		for _, sk := range skips { // v1.2.20：改 sk，不再遮蔽汇总参数 s
+			if isLargeObjectSkip(sk) {
+				largeObjects++
+				continue
+			}
 			switch sk.Reason {
 			case "named_missing":
 				missing++
@@ -705,6 +791,34 @@ func BuildVerdict(s ReportSummary, db *DbState, types []TypeCoverage, skips []Sk
 				partBound++
 			case "domain_default_unresolved":
 				domDefault++
+			case "check_constraint_undecoded":
+				ckUndecoded++
+			case "sys_catalog_io_error":
+				sysIO++
+			case "proc_signature_unresolved":
+				procSignature++
+			case "proc_kind_unsupported":
+				procKind++
+			case "proc_config_unresolved":
+				procConfig++
+			case "proc_arg_default_unresolved":
+				procDefaults++
+			case "virtual_generated_unresolved":
+				virtualGenerated++
+			case "value_decode_degraded":
+				decodeDegraded++
+			case "trigger_args_unresolved":
+				triggerArgs++
+			case "trigger_update_of_unresolved":
+				triggerUpdateOf++
+			case "trigger_when_unresolved":
+				triggerWhen++
+			case "fk_definition_unresolved":
+				fkDefinition++
+			case "identity_options_unresolved":
+				warn("IDENTITY 序列选项无法离线还原，已按目标端默认值输出（见 skipped[] reason=identity_options_unresolved）")
+			case "foreign_key_unresolved":
+				foreignKeyUnresolved++
 			}
 		}
 		// 与 BuildSummary 的口径耦合见 RelKindDomain 常量注释：此处按 reason
@@ -724,8 +838,50 @@ func BuildVerdict(s ReportSummary, db *DbState, types []TypeCoverage, skips []Sk
 		if domDefault > 0 {
 			warn("%d 个域的 DEFAULT 表达式无法离线还原（DDL 已省略 DEFAULT，回灌后引用该域的列默认值缺失，见 skipped[] reason=domain_default_unresolved）", domDefault)
 		}
+		// v1.4.0（六审 N3）：CHECK 约束反解失败 → warn（口径与 domain_default 一致：
+		// 已有数据不变，仅未来写入失去表级校验；旧版完全静默）。
+		if ckUndecoded > 0 {
+			warn("%d 个 CHECK 约束的表达式无法离线反解（回灌后表级校验缺失，需按源库 pg_get_constraintdef 人工补建，见 skipped[] reason=check_constraint_undecoded）", ckUndecoded)
+		}
+		if largeObjects > 0 {
+			fail("%d 个大对象因页数据、元数据或完整性不可确认被拒绝输出（数据不完整，见 skipped[] 的 lo_* 原因）", largeObjects)
+		}
+		if sysIO > 0 {
+			fail("系统目录读取失败 %d 处，表/列/对象定义可能不完整（见 skipped[] reason=sys_catalog_io_error）", sysIO)
+		}
+		if procSignature > 0 {
+			warn("%d 个函数的参数类型无法完整解析，CREATE FUNCTION 已省略（见 skipped[] reason=proc_signature_unresolved）", procSignature)
+		}
+		if procKind > 0 {
+			warn("%d 个聚合/窗口函数需 pg_aggregate/pg_window 才能还原，CREATE FUNCTION 已省略（见 skipped[] reason=proc_kind_unsupported）", procKind)
+		}
+		if procConfig > 0 {
+			warn("%d 个函数的 SET 配置无法完整解析，相关配置未导出（见 skipped[] reason=proc_config_unresolved）", procConfig)
+		}
+		if procDefaults > 0 {
+			warn("%d 个函数的参数默认值无法完整解析，相关 DEFAULT 未导出（见 skipped[] reason=proc_arg_default_unresolved）", procDefaults)
+		}
+		if virtualGenerated > 0 {
+			warn("%d 个虚拟生成列未落盘，DDL 已降级为普通可空列，需按源库表达式重建（见 skipped[] reason=virtual_generated_unresolved）", virtualGenerated)
+		}
 		if missing > 0 {
-			warn("指定的 %d 张表在 catalog 中未找到（见 skipped[]，reason=named_missing）", missing)
+			if s.TablesTotal == 0 && s.auxiliaryExported == 0 {
+				fail("指定的 %d 张表在 catalog 中未找到，且没有成功导出任何表或辅助对象（见 skipped[]，reason=named_missing）", missing)
+			} else {
+				warn("指定的 %d 张表在 catalog 中未找到（见 skipped[]，reason=named_missing）", missing)
+			}
+		}
+		if decodeDegraded > 0 {
+			warn("%d 处值解码发生降级，已保留原文但可能无法按原类型回灌（见 skipped[] reason=value_decode_degraded）", decodeDegraded)
+		}
+		if triggerArgs > 0 || triggerUpdateOf > 0 || triggerWhen > 0 {
+			warn("%d 个触发器的参数、UPDATE OF 列或 WHEN 条件无法完整还原，相关触发器未导出（见 skipped[] 的 trigger_* 原因）", triggerArgs+triggerUpdateOf+triggerWhen)
+		}
+		if foreignKeyUnresolved > 0 {
+			warn("%d 张表的外键约束未导出，需人工补建（见 skipped[] reason=foreign_key_unresolved）", foreignKeyUnresolved)
+		}
+		if fkDefinition > 0 {
+			warn("%d 个外键定义无法完整还原，相关外键未导出（见 skipped[] reason=fk_definition_unresolved）", fkDefinition)
 		}
 	}
 	return v
@@ -819,16 +975,24 @@ type ExportReportEntry struct {
 	ToastMissing       int64             `json:"toast_missing,omitempty"`
 	// v1.2.20：加密表 TOAST 索引为空（金仓加密表的 TOAST 用独立密钥，--enckey 解不开）
 	// → 该表外置列必然全 NULL。属确定性数据丢失，判 fail。
-	ToastUndecryptable       bool   `json:"toast_undecryptable,omitempty"`
-	ToastUndecryptableReason string `json:"toast_undecryptable_reason,omitempty"`
-	ToastCorrupt             int64  `json:"toast_corrupt,omitempty"`
-	File                     string `json:"file,omitempty"`
-	Bytes                    int64  `json:"bytes,omitempty"`
-	Checksum                 string `json:"checksum,omitempty"`
-	ElapsedMs                int64  `json:"elapsed_ms"`
-	PageSize                 int    `json:"page_size"`
-	Encoding                 string `json:"encoding,omitempty"`
-	Error                    string `json:"error,omitempty"`
+	ToastUndecryptable       bool     `json:"toast_undecryptable,omitempty"`
+	ToastUndecryptableReason string   `json:"toast_undecryptable_reason,omitempty"`
+	ToastCorrupt             int64    `json:"toast_corrupt,omitempty"`
+	File                     string   `json:"file,omitempty"`
+	DDLFile                  string   `json:"ddl_file,omitempty"`
+	SQLName                  string   `json:"sql_name,omitempty"`
+	Fields                   []string `json:"fields,omitempty"`
+	// v1.4.2（审计 P1-2）：--fields 裁剪时的最终有序列清单。
+	// import_all.sh 必须按同一列清单生成 \copy，否则批量回灌会静默错列。
+	// 与 Fields 保留同一投影；CopyColumns 是面向 COPY 的兼容别名。
+	CopyColumns []string `json:"copy_columns,omitempty"`
+	Bytes       int64    `json:"bytes,omitempty"`
+	Checksum    string   `json:"checksum,omitempty"`
+	DDLChecksum string   `json:"ddl_checksum,omitempty"`
+	ElapsedMs   int64    `json:"elapsed_ms"`
+	PageSize    int      `json:"page_size"`
+	Encoding    string   `json:"encoding,omitempty"`
+	Error       string   `json:"error,omitempty"`
 	// ---- v1.0.53 完整性自证 ----
 	// RowsEstimate：pg_class.reltuples 取整（上次 VACUUM/ANALYZE 的估计行数）
 	RowsEstimate int64 `json:"rows_estimate,omitempty"`

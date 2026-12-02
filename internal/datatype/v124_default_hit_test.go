@@ -43,7 +43,7 @@ func TestV124DefaultHitRecorded(t *testing.T) {
 // bytea 的 \x 是合法格式，不得计入
 func TestV124ByteaHexNotRecorded(t *testing.T) {
 	defer resetDefaultHits()()
-	got := DecodeValue(BYTEAOID, []byte{0xde, 0xad, 0xbe, 0xef})
+	got := DecodeValue(BYTEAOID, []byte{11, 0xde, 0xad, 0xbe, 0xef}) // 合法 1B varlena，payload=deadbeef
 	if !strings.HasPrefix(got, `\x`) {
 		t.Fatalf("bytea 应输出 \\x 格式，got %q", got)
 	}

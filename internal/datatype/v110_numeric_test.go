@@ -50,9 +50,9 @@ func TestNumericTrailingZeroGroups(t *testing.T) {
 		{"10000.00", false, 1, 2, []uint16{1}, "10000.00"},
 	}
 	for _, c := range cases {
-		got := numericDiskToStr(numericPayload(c.neg, c.weight, c.dscale, c.digits))
-		if got != c.want {
-			t.Fatalf("%s: got %q want %q", c.name, got, c.want)
+		got, ok := numericDiskToStr(numericPayload(c.neg, c.weight, c.dscale, c.digits))
+		if !ok || got != c.want {
+			t.Fatalf("%s: got %q ok=%v want %q", c.name, got, ok, c.want)
 		}
 	}
 }
@@ -60,13 +60,13 @@ func TestNumericTrailingZeroGroups(t *testing.T) {
 // TestNumericPreservesZeroGroups：显式带 0 数字组的形态（10000.5 的真实存储）
 func TestNumericPreservesZeroGroups(t *testing.T) {
 	// 10000.5 → weight=1, digits=[1, 0, 5000], dscale=1
-	got := numericDiskToStr(numericPayload(false, 1, 1, []uint16{1, 0, 5000}))
-	if got != "10000.5" {
-		t.Fatalf("got %q want 10000.5", got)
+	got, ok := numericDiskToStr(numericPayload(false, 1, 1, []uint16{1, 0, 5000}))
+	if !ok || got != "10000.5" {
+		t.Fatalf("got %q ok=%v want 10000.5", got, ok)
 	}
 	// 100000000.25 → weight=2, digits=[1, 0, 0, 2500], dscale=2
-	got = numericDiskToStr(numericPayload(false, 2, 2, []uint16{1, 0, 0, 2500}))
-	if got != "100000000.25" {
-		t.Fatalf("got %q want 100000000.25", got)
+	got, ok = numericDiskToStr(numericPayload(false, 2, 2, []uint16{1, 0, 0, 2500}))
+	if !ok || got != "100000000.25" {
+		t.Fatalf("got %q ok=%v want 100000000.25", got, ok)
 	}
 }

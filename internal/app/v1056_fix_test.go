@@ -188,6 +188,47 @@ func TestV1056MetaJSONAttGenerated(t *testing.T) {
 	}
 }
 
+// ---- v1.4.1 N4 回归：meta.json OID 往返 + 分区子表反查 ----
+
+func TestV141MetaJSONOIDRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "meta.json")
+	// 分区父表 p（oid=100, child_oids=[101]）与子表 c（oid=101）。导出侧需把 oid
+	// 序列化；加载侧需回填 tm.OID，否则 buildOIDIndex 建空索引、子表反查全失败。
+	body := `{"database":"d","pg_version":17,"tables":[` +
+		`{"schema":"public","table":"p","oid":100,"relfilenode":200,"toastrelid":0,"primary_key":null,"columns":[],"rel_kind":"p","child_oids":[101]},` +
+		`{"schema":"public","table":"c","oid":101,"relfilenode":201,"toastrelid":0,"primary_key":null,"columns":[],"rel_kind":"r","part_parent":100}` +
+		`]}`
+	if err := os.WriteFile(p, []byte(body), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, tables, err := catalog.LoadMetaJSON(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := tables["public.p"]
+	child := tables["public.c"]
+	if parent == nil || parent.OID != 100 {
+		t.Fatalf("父表 OID 未回填: %+v", parent)
+	}
+	if child == nil || child.OID != 101 {
+		t.Fatalf("子表 OID 未回填: %+v", child)
+	}
+	// 导出侧：MetaTableJSON 必须序列化 oid 字段
+	data, _ := json.Marshal(catalog.MetaTableJSON{Schema: "public", Table: "x", OID: 555, RelFileNode: 1})
+	if !bytes.Contains(data, []byte(`"oid":555`)) {
+		t.Fatalf("MetaTableJSON 未序列化 oid: %s", data)
+	}
+	// 关键回归：buildOIDIndex 按 OID 建索引，分区展开靠 ChildOIDs 反查子表
+	oidMap := buildOIDIndex(tables)
+	if oidMap[100] != parent || oidMap[101] != child {
+		t.Fatalf("buildOIDIndex 未按 OID 建索引: %+v", oidMap)
+	}
+	if len(parent.ChildOIDs) != 1 || oidMap[parent.ChildOIDs[0]] != child {
+		t.Fatalf("父表 ChildOIDs 反查不到子表: parent=%+v map=%+v", parent, oidMap)
+	}
+}
+
 // ---- P3-G7：engine.TryAutoLayout 短文件越界 ----
 
 func TestV1056TryAutoLayoutShortBuf(t *testing.T) {
@@ -230,12 +271,12 @@ func TestV1056SchemaObjectFilter(t *testing.T) {
 func TestV1056JSONBGuard(t *testing.T) {
 	payload := []byte{0x01, 0x02, 0x03, 0x04}
 	// e 远超 payload 末尾：旧版直接 panic
-	if got := datatype.JsonbScalarToText(0, payload, 4, 0, 1000); got != "null" {
-		t.Fatalf("越界 jsonb 标量应输出 null, 实际 %q", got)
+	if got := datatype.JsonbScalarToText(0, payload, 4, 0, 1000); got != `\x01020304` {
+		t.Fatalf("越界 jsonb 标量应保留原始字节, 实际 %q", got)
 	}
 	// aligned > dataOff+e（numeric 分支畸形长度）
-	if got := datatype.JsonbScalarToText(datatype.JENTRY_ISNUM, payload, 4, 1, 2); got != "null" {
-		t.Fatalf("numeric aligned 越界应输出 null, 实际 %q", got)
+	if got := datatype.JsonbScalarToText(datatype.JENTRY_ISNUM, payload, 4, 1, 2); got != `\x01020304` {
+		t.Fatalf("numeric aligned 越界应保留原始字节, 实际 %q", got)
 	}
 }
 

@@ -66,13 +66,13 @@ func TestV1218TypmodCastUserProcNotRewritten(t *testing.T) {
 	if strings.Contains(got, "CAST(") {
 		t.Errorf("用户 schema 下的 myschema.numeric(col, 2) 被误渲染成 CAST（函数调用被静默改成类型转换）: %q", got)
 	}
-	if !strings.Contains(got, "numeric(") {
-		t.Errorf("应退回通用函数调用渲染 numeric(a, b)，实际 %q", got)
+	if !strings.Contains(got, `"numeric"(`) {
+		t.Errorf("应退回通用函数调用渲染 \"numeric\"(a, b)，实际 %q", got)
 	}
 	// 必须补上 schema 限定：裸 numeric(12.5, 2) 回灌时会被 search_path 解析到
 	// pg_catalog.numeric，进而变成语法错误（PG: syntax error at or near ";"）。
 	// 这是 v1.2.18 第一版漏掉的一环 —— 只拒绝 typmod 分支还不够。
-	if !strings.Contains(got, `"myschema".numeric(`) {
+	if !strings.Contains(got, `"myschema"."numeric"(`) {
 		t.Errorf("用户 schema 下的函数调用必须带 schema 限定（否则回灌被解析成 pg_catalog 同名函数 → 语法错误），实际 %q", got)
 	}
 }
@@ -95,6 +95,20 @@ func TestV1218TypmodCastNilMapKeepsCompat(t *testing.T) {
 	}
 }
 
+// 非 nil 映射中的未知 OID 不得按系统函数处理，否则目录缺行时仍会静默改成 CAST。
+func TestV1218TypmodCastUnknownProcNotRewritten(t *testing.T) {
+	old := procNamespaces
+	t.Cleanup(func() { procNamespaces = old })
+
+	SetProcNamespaces(map[uint32]string{1701: "pg_catalog"})
+	procMap := map[uint32]string{99998: "numeric"}
+	raw := `{FUNCEXPR :funcid 99998 :funcresulttype 1700 :funcretset false :funcvariadic false :funcformat 0 :funccollid 0 :inputcollid 0 :args ({CONST :consttype 1700 :consttypmod -1 :constcollid 0 :constlen -1 :constbyval false :constisnull false :location 1 :constvalue 4 [ 0 0 0 0 ]} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :constisnull false :location 2 :constvalue 4 [ 2 0 0 0 ]})}`
+	got := DeparseNodeTree(raw, map[uint32]OpInfo{}, procMap, nil)
+	if strings.Contains(got, "CAST(") || !strings.Contains(got, `"numeric"(`) {
+		t.Fatalf("未知 OID 应保守保留函数调用，实际 %q", got)
+	}
+}
+
 // isSystemProc 三态直测
 func TestV1218IsSystemProc(t *testing.T) {
 	old := procNamespaces
@@ -112,7 +126,7 @@ func TestV1218IsSystemProc(t *testing.T) {
 		4: "myschema",
 		5: "public",
 	}
-	cases := map[uint32]bool{1: true, 2: true, 3: true, 4: false, 5: false, 99: true}
+	cases := map[uint32]bool{1: true, 2: true, 3: true, 4: false, 5: false, 99: false}
 	for oid, want := range cases {
 		if got := isSystemProc(oid); got != want {
 			t.Errorf("isSystemProc(%d) = %v, want %v", oid, got, want)

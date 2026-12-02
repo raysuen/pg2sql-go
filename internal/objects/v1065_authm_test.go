@@ -12,22 +12,40 @@ import (
 
 func TestV1065AuthMembersLayoutAnchor(t *testing.T) {
 	col := func(n int) datatype.ColLen { return datatype.ColLen{AttLen: n, AttAlign: "i"} }
+	boolCol := func() datatype.ColLen { return datatype.ColLen{AttLen: 1, AttAlign: "c"} }
 
-	// 正确布局：[oid 4][roleid 4][member 4][grantor 4][admin 1]
-	good := []datatype.ColLen{col(4), col(4), col(4), col(4), {AttLen: 1, AttAlign: "c"}}
-	if !validAuthMembersLayout(good) {
-		t.Fatalf("标准 pg_auth_members 布局应通过校验")
+	// v1.4.3（五审 P1）：PG12+ 真实布局无 oid——[roleid 4][member 4][grantor 4][admin 1]
+	good := []datatype.ColLen{col(4), col(4), col(4), boolCol()}
+	if base, has16, ok := authMembersShape(good); !ok || base != 0 || has16 {
+		t.Fatalf("PG12+ 四列布局应按 base=0 通过: base=%d has16=%v ok=%v", base, has16, ok)
+	}
+
+	// PG16+：[roleid][member][grantor][admin][inherit][set]
+	pg16 := []datatype.ColLen{col(4), col(4), col(4), boolCol(), boolCol(), boolCol()}
+	if base, has16, ok := authMembersShape(pg16); !ok || base != 0 || !has16 {
+		t.Fatalf("PG16+ 六列布局应按 base=0/has16 通过: base=%d has16=%v ok=%v", base, has16, ok)
+	}
+
+	// hasoids 形态（PG<12）：[oid][roleid][member][grantor][admin]
+	hasOids := []datatype.ColLen{col(4), col(4), col(4), col(4), boolCol()}
+	if base, has16, ok := authMembersShape(hasOids); !ok || base != 1 || has16 {
+		t.Fatalf("hasoids 五列布局应按 base=1 通过: base=%d has16=%v ok=%v", base, has16, ok)
 	}
 
 	// 金仓 V8/V9：系统列正 attnum 1-6 混入 → [tableoid][cmax][xmax][cmin][xmin]...
-	// 旧判据只查前三个 4B，会把 cmax/xmax 当成 roleid/member 解析。
+	// 必须被拒绝，否则 cmax/xmax 会被当成 roleid/member 解析。
 	sys := []datatype.ColLen{col(4), col(4), col(4), col(4), col(4), col(4)}
-	if validAuthMembersLayout(sys) {
+	if _, _, ok := authMembersShape(sys); ok {
 		t.Fatalf("含系统列的伪布局必须被拒绝（否则成员关系会被静默丢成 0）")
 	}
 
+	// admin 位不是 1B bool 同样拒绝（4 个 4B 不是任何合法形状）
+	if _, _, ok := authMembersShape([]datatype.ColLen{col(4), col(4), col(4), col(4)}); ok {
+		t.Fatalf("admin 锚点缺失应拒绝")
+	}
+
 	// 列数不足同样拒绝
-	if validAuthMembersLayout([]datatype.ColLen{col(4), col(4)}) {
+	if _, _, ok := authMembersShape([]datatype.ColLen{col(4), col(4)}); ok {
 		t.Fatalf("列数不足应拒绝")
 	}
 }

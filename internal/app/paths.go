@@ -3,6 +3,7 @@ package app
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"pg2sql/internal/config"
@@ -29,6 +30,45 @@ func singleFileArg(o *config.Options) bool {
 	}
 	logx.ErrorExit(fmt.Sprintf("位置参数路径不存在: %s（若为数据库目录请检查拼写；单文件模式请指向 base/<oid>/<relfilenode> 表数据文件；fsm/vm 为辅助文件不能作为输入）", o.DataFile))
 	return true
+}
+
+func resolveClusterRoot(o *config.Options) string {
+	if o == nil {
+		return ""
+	}
+	if o.Datadir != "" {
+		return o.Datadir
+	}
+	if o.DataFile == "" {
+		return ""
+	}
+	if root, _, ok := config.ParseTblspcPath(o.DataFile); ok && root != "" {
+		return root
+	}
+	cur := o.DataFile
+	if fi, err := os.Stat(cur); err != nil || !fi.IsDir() {
+		cur = filepath.Dir(cur)
+	}
+	for range 6 {
+		if fi, err := os.Stat(cur); err == nil && fi.IsDir() {
+			if _, err := os.Stat(filepath.Join(cur, "PG_VERSION")); err == nil {
+				return cur
+			}
+			if _, err := os.Stat(filepath.Join(cur, "base")); err == nil {
+				for _, marker := range []string{"global/pg_filenode.map", "global/sys_filenode.map"} {
+					if _, err := os.Stat(filepath.Join(cur, marker)); err == nil {
+						return cur
+					}
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
 }
 
 func resolveDbDir(o *config.Options) string {
@@ -89,21 +129,26 @@ func sanitizeFileComponent(s string) string {
 	if s == "" {
 		return "_"
 	}
+	const hexDigits = "0123456789ABCDEF"
 	var b strings.Builder
 	for _, r := range s {
 		switch r {
-		case '/', '\\', 0:
-			b.WriteByte('_')
+		case '%', '.', '/', '\\', 0:
+			// 百分号本身也必须编码，保证编码结果可逆且不会与字面 %2E 等碰撞。
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[byte(r)>>4])
+			b.WriteByte(hexDigits[byte(r)&0x0f])
 		default:
-			b.WriteRune(r)
+			if r < 0x20 || r == 0x7f {
+				b.WriteByte('%')
+				b.WriteByte(hexDigits[byte(r)>>4])
+				b.WriteByte(hexDigits[byte(r)&0x0f])
+			} else {
+				b.WriteRune(r)
+			}
 		}
 	}
-	out := b.String()
-	// "." / ".." / "..." 之类的纯点组件在 Join 中会被当成相对路径
-	if strings.Trim(out, ".") == "" {
-		return "_"
-	}
-	return out
+	return b.String()
 }
 
 // resolveOutputPath：解析 --output 目标路径（对齐 Python _resolve_output_path）
@@ -132,6 +177,75 @@ func resolveOutputPath(output string, tm *engine.TableMeta, fileType string) str
 		return output
 	}
 	return output + "." + ext
+}
+
+// dedupAndCheckTasks：批量任务按 OID/名称去重，并预检主产物与独立 DDL 产物路径。
+// 必须在派发 goroutine 前完成，避免 --jobs 并发写同一文件。
+func dedupAndCheckTasks(o *config.Options, tasks []*engine.TableMeta) ([]*engine.TableMeta, error) {
+	tasks = dedupeTableTasks(tasks)
+	if len(tasks) > 1 && o.Toast != "" {
+		return nil, fmt.Errorf("--toast 只能用于单表导出；批量模式会自动按各表的 reltoastrelid 定位 TOAST，不能共用同一文件")
+	}
+	if err := validateTaskOutputs(o, tasks); err != nil {
+		return nil, err
+	}
+	return tasks, nil
+}
+
+func dedupeTableTasks(tasks []*engine.TableMeta) []*engine.TableMeta {
+	seen := make(map[string]bool, len(tasks))
+	out := make([]*engine.TableMeta, 0, len(tasks))
+	for _, tm := range tasks {
+		if tm == nil {
+			continue
+		}
+		key := tableMetaKey(tm)
+		if tm.OID != 0 {
+			key = fmt.Sprintf("oid:%d", tm.OID)
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, tm)
+	}
+	return out
+}
+
+func validateTaskOutputs(o *config.Options, tasks []*engine.TableMeta) error {
+	if o.Output == "" {
+		return nil
+	}
+	fileType := "sql"
+	if o.Data {
+		fileType = "csv"
+		if o.TextFormat {
+			fileType = "txt"
+		}
+	} else if o.DDL && !o.SQL && !o.Count && !o.Deleted && !o.OnlyDeleted {
+		fileType = "ddl"
+	}
+	used := make(map[string]string, len(tasks)*2)
+	for _, tm := range tasks {
+		if tm == nil {
+			continue
+		}
+		paths := []string{resolveOutputPath(o.Output, tm, fileType)}
+		if o.DDL && (o.SQL || o.Data || o.Count || o.Deleted || o.OnlyDeleted) {
+			paths = append(paths, resolveOutputPath(o.Output, tm, "ddl"))
+		}
+		for _, path := range paths {
+			abs, err := filepath.Abs(path)
+			if err != nil {
+				abs = path
+			}
+			if prev, ok := used[abs]; ok {
+				return fmt.Errorf("输出路径冲突: %s 与 %s 都写入 %s", prev, tm.FullName(), path)
+			}
+			used[abs] = tm.FullName()
+		}
+	}
+	return nil
 }
 
 // ddlOutputPath：根据数据文件路径推导 DDL 独立文件路径，保证与数据文件不碰撞。
@@ -182,4 +296,88 @@ func ensureOutDir(path string) {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		os.MkdirAll(dir, 0755)
 	}
+}
+
+// createOutputTemp：在目标同目录创建临时文件（v1.4.2，审计 P2-14）。
+// 同目录才能保证 rename 原子（跨文件系统 rename 会失败）。
+// writeStreamAtomic：以「同目录临时文件 → fsync → rename」方式写出辅助产物
+// （v1.4.2，审计 P2-14）。fn 返回写入字节数；失败时临时文件被清理，目标文件
+// 保持不变。
+func writeStreamAtomic(path string, mode os.FileMode, fn func(io.Writer) (int64, error)) (int64, error) {
+	registerExportOutput(path)
+	if outputIsSpecial(path) {
+		// 设备、FIFO 等特殊文件只能直接写；rename 会替换设备节点或破坏管道语义。
+		f, err := os.OpenFile(path, os.O_WRONLY, mode)
+		if err != nil {
+			return 0, err
+		}
+		n, werr := fn(f)
+		cerr := f.Close()
+		if werr != nil {
+			return n, werr
+		}
+		if cerr != nil {
+			return n, cerr
+		}
+		return n, nil
+	}
+	f, tmp, err := createOutputTemp(path)
+	if err != nil {
+		return 0, err
+	}
+	n, werr := fn(f)
+	if werr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return n, werr
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return n, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return n, err
+	}
+	finalMode := mode
+	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
+		finalMode = fi.Mode().Perm()
+	}
+	if err := os.Chmod(tmp, finalMode); err != nil {
+		_ = os.Remove(tmp)
+		return n, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return n, err
+	}
+	return n, nil
+}
+
+// writeFileAtomic：字节切片的原子写封装；所有写出路径统一登记供报告冲突守卫使用。
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	_, err := writeStreamAtomic(path, mode, func(w io.Writer) (int64, error) {
+		n, err := w.Write(data)
+		return int64(n), err
+	})
+	return err
+}
+
+// outputIsSpecial：目标已存在且不是普通文件（/dev/null、FIFO 等）。
+func outputIsSpecial(outPath string) bool {
+	fi, err := os.Stat(outPath)
+	return err == nil && !fi.Mode().IsRegular()
+}
+
+func createOutputTemp(outPath string) (*os.File, string, error) {
+	dir := filepath.Dir(outPath)
+	if dir == "" {
+		dir = "."
+	}
+	f, err := os.CreateTemp(dir, ".pg2sql-out-*")
+	if err != nil {
+		return nil, "", err
+	}
+	return f, f.Name(), nil
 }

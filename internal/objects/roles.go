@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"pg2sql/internal/catalog"
+	"pg2sql/internal/charset"
 	"pg2sql/internal/datatype"
 	"pg2sql/internal/engine"
 	"pg2sql/internal/logx"
@@ -53,11 +54,21 @@ type RoleMember struct {
 	Has16Col bool // PG16+ 才有 inherit_option/set_option 列
 }
 
+// RoleDatabaseSetting：pg_db_role_setting 的一行。SetDatabase=0 表示所有库，
+// SetRole=0 表示数据库级；两者都非零表示角色在指定库的覆盖值。
+type RoleDatabaseSetting struct {
+	SetDatabase uint32
+	SetRole     uint32
+	Settings    []string // 每条 "name=value"（GUC 的原始字符串形式）
+}
+
 // RoleSet：一次导出的完整结果
 type RoleSet struct {
-	Roles   []RoleRow
-	Members []RoleMember
-	Layout  string // "dynamic" | "fixed"（调试/日志用）
+	Roles         []RoleRow
+	Members       []RoleMember
+	Settings      []RoleDatabaseSetting
+	DatabaseNames map[uint32]string
+	Layout        string // "dynamic" | "fixed"（调试/日志用）
 }
 
 // FirstNormalObjectId：initdb 阶段创建对象的 OID 上界（PG 与金仓同值）。
@@ -370,23 +381,27 @@ func LoadRoles(dbDir, root string, version int, isKB bool, ps int) (*RoleSet, er
 
 	// ---- 成员关系 ----
 	memPath := sharedCatalogPath(root, 1261, map[string]bool{"pg_auth_members": true, "sys_auth_members": true}, ps)
+	if memPath == "" {
+		return nil, fmt.Errorf("pg_auth_members/sys_auth_members 缺失或不可读，拒绝输出不完整的角色成员关系")
+	}
 	if memPath != "" {
 		mlayout := sysCatalogLayout(dbDir, 1261,
 			[]string{"sys_auth_members", "pg_auth_members"}, version, isKB)
-		// v1.0.65 修复（P1-4）：has16 必须来自【校验通过】的布局——金仓 V8/V9 的
-		// pg_attribute 把系统列（tableoid/cmax/xmax/cmin/xmin/ctid）列为正 attnum
-		// 1-6 且 TableLayout 未剔除，未校验前 len>=7 恒真，Has16Col 被错误置位，
-		// 随后按垃圾字段输出 INHERIT/SET 选项。
+		// v1.0.65 修复（P1-4）：布局必须过形状校验——金仓 V8/V9 的
+		// pg_attribute 把系统列（tableoid/cmax/xmax/cmin/xmin/ctid）列为正
+		// attnum 且 TableLayout 未剔除，未校验前按垃圾字段输出 INHERIT/SET。
+		// v1.4.3（五审 P1）：校验同时给出字段起点 base——PG12+/金仓的
+		// pg_auth_members 无 oid 列（4/6 列），旧实现按 len>4 猜 oid 槽，
+		// 4 列真实布局被回退成带 oid 的固定布局后整体错位一格。
 		normalized := normalizeOidFirst(mlayout)
-		has16 := false
-		if validAuthMembersLayout(normalized) {
+		base, has16, ok := authMembersShape(normalized)
+		if ok {
 			mlayout = normalized
-			has16 = len(mlayout) >= 7
 		} else {
-			// 布局不可信（金仓系统列混入 / TableLayout 失败）：回退固定布局。
-			// inherit/set 列是 PG16 才引入的，按内核版本判定。
+			// 布局不可信（金仓系统列混入 / TableLayout 失败）：回退物理形状。
+			// PG12+（含金仓）无 oid 槽；inherit/set 列是 PG16 才引入的。
 			mlayout = fixedAuthMembersLayout(version >= 16)
-			has16 = version >= 16
+			base, has16 = 0, version >= 16
 		}
 		for tup := range engine.IterSysTuples(memPath, version, isKB) {
 			nulls := tup.GetNulls()
@@ -394,10 +409,6 @@ func LoadRoles(dbDir, root string, version int, isKB bool, ps int) (*RoleSet, er
 				nulls = append([]bool{false}, nulls...)
 			}
 			fields := datatype.ExtractFieldsDirect(tup.Raw, tup.THoff, nulls, mlayout)
-			base := 0
-			if len(mlayout) > 0 && mlayout[0].AttLen == 4 && len(mlayout) > 4 {
-				base = 1 // oid 普通列
-			}
 			if len(fields) < base+4 {
 				continue
 			}
@@ -427,7 +438,190 @@ func LoadRoles(dbDir, root string, version int, isKB bool, ps int) (*RoleSet, er
 			}
 		}
 	}
+	if err := loadRoleDatabaseSettings(rs, dbDir, root, version, isKB, ps); err != nil {
+		return nil, err
+	}
 	return rs, nil
+}
+
+const pgDbRoleSettingRelFile = 2964
+
+// loadRoleDatabaseSettings 读取 pg_db_role_setting 的 setconfig。
+// 该目录是**共享目录**：物理文件在 global/（PG12~17 为 global/2964；PG18 起
+// shared catalog 的 pg_class.relfilenode 为 0，实际文件名仍按内核映射落到全局目录）。
+// 角色级与库级 GUC 各存一行，按 (setdatabase,setrole,setconfig) 去重。
+// v1.4.3（四审 P1·Docker 实库）：旧实现只扫库目录 base/<oid>，PG 实库上一个文件
+// 都找不到 → ALTER ROLE/DATABASE ... SET 全部丢失，新 fail-closed 检查直接拒绝输出。
+// 现在 global/ 优先，库目录保留兜底（金仓把 sys_* 实体放在库内的布局）。
+func loadRoleDatabaseSettings(rs *RoleSet, dbDir, root string, version int, isKB bool, ps int) error {
+	if rs == nil {
+		return fmt.Errorf("角色集合为空，无法读取数据库级 GUC")
+	}
+	rs.DatabaseNames = loadDatabaseNames(root, version, isKB, ps)
+	seen := map[string]bool{}
+	found := false
+	layout := []datatype.ColLen{
+		{AttLen: 4, IsVarlena: false, AttAlign: "i"},
+		{AttLen: 4, IsVarlena: false, AttAlign: "i"},
+		{AttLen: 0, IsVarlena: true, AttAlign: "i"},
+	}
+	dirs := catalogDbCandidates(dbDir)
+	if root != "" {
+		globalDir := filepath.Join(root, "global")
+		if fi, err := os.Stat(globalDir); err == nil && fi.IsDir() {
+			dirs = append([]string{globalDir}, dirs...)
+		}
+	}
+	for _, d := range dirs {
+		path := engine.DetectSysFile(d, pgDbRoleSettingRelFile,
+			map[string]bool{"pg_db_role_setting": true, "sys_db_role_setting": true}, ps)
+		if path == "" {
+			continue
+		}
+		found = true
+		for tup := range engine.IterSysTuples(path, version, isKB) {
+			if !tup.IsLive() {
+				continue
+			}
+			nulls := tup.GetNulls()
+			fields, badCol := datatype.ExtractFieldsDirectEx(tup.Raw, tup.THoff, nulls, layout)
+			if badCol >= 0 || len(fields) < 3 || fields[0] == nil || fields[1] == nil || fields[2] == nil ||
+				len(*fields[0]) < 4 || len(*fields[1]) < 4 {
+				logx.Logf("警告: pg_db_role_setting 存在畸形元组（文件=%s），已跳过", path)
+				continue
+			}
+			settings, err := decodeGUCArray(*fields[2])
+			if err != nil {
+				logx.Logf("警告: pg_db_role_setting setconfig 畸形（文件=%s）: %v，已跳过", path, err)
+				continue
+			}
+			// v1.4.3（四审 P1·Docker 实库）：setconfig 的每个数组元素是**一条**
+			// "name=value"（如 work_mem=64MB、search_path="public, pg_catalog"），
+			// 不是 [name,value,name,value] 成对排列。旧实现按成对校验，1 个元素的
+			// 真实行因 len%2!=0 被判畸形整条跳过。
+			valid := len(settings) > 0
+			for _, s := range settings {
+				eq := strings.IndexByte(s, '=')
+				if eq <= 0 || strings.IndexByte(s, 0) >= 0 {
+					valid = false
+					break
+				}
+			}
+			if !valid {
+				logx.Logf("警告: pg_db_role_setting GUC 名/值非法（文件=%s），已跳过", path)
+				continue
+			}
+			row := RoleDatabaseSetting{
+				SetDatabase: binary.LittleEndian.Uint32(*fields[0]),
+				SetRole:     binary.LittleEndian.Uint32(*fields[1]),
+				Settings:    settings,
+			}
+			key := fmt.Sprintf("%d/%d/%q", row.SetDatabase, row.SetRole, settings)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			rs.Settings = append(rs.Settings, row)
+		}
+	}
+	if !found {
+		return fmt.Errorf("pg_db_role_setting/sys_db_role_setting 缺失或不可读，拒绝输出不完整的数据库级角色 GUC")
+	}
+	return nil
+}
+
+// decodeGUCArray 严格解析 setconfig text[]，保留数据库编码解码后的原始 GUC 值。
+func decodeGUCArray(raw []byte) ([]string, error) {
+	kind, total, _, _ := datatype.VarlenaParse(raw, 0)
+	if kind == "" || total != len(raw) || kind == datatype.VARLENA_EXTERNAL {
+		return nil, fmt.Errorf("text[] varlena 头非法")
+	}
+	payload := datatype.VarlenaPayloadBytes(raw)
+	if len(payload) < 12 {
+		return nil, fmt.Errorf("text[] 数组头截断")
+	}
+	ndim := int(int32(binary.LittleEndian.Uint32(payload)))
+	// v1.4.3（四审 P1）：payload[4:] 是 ArrayType.dataoffset，不是 flags。
+	// 无 NULL 的数组该值为 0；含 NULL 位图时是元素数据区的绝对偏移（>=24）。
+	// 旧实现按 1 位 flags 解读、且元素起点少算 4 字节（12+bitmap 漏了 lbound），
+	// 导致所有 ALTER ROLE/DATABASE ... SET 的 setconfig text[] 解析失败被整条跳过。
+	// 含 NULL 位图的数组（dataoffset!=0）直接拒绝——setconfig 不该出现 NULL。
+	dataoff := binary.LittleEndian.Uint32(payload[4:])
+	elemType := binary.LittleEndian.Uint32(payload[8:])
+	out := []string{}
+	if ndim == 0 {
+		// 空数组：部分内核构造时 elemtype 留 0，两种值都接受。
+		if dataoff != 0 || (elemType != 0 && elemType != 25) {
+			return nil, fmt.Errorf("text[] 空数组头部非法")
+		}
+		return out, nil
+	}
+	if ndim != 1 || dataoff != 0 || elemType != 25 {
+		return nil, fmt.Errorf("text[] 维数/元素类型非法")
+	}
+	if len(payload) < 20 {
+		return nil, fmt.Errorf("text[] 维度截断")
+	}
+	n := int(int32(binary.LittleEndian.Uint32(payload[12:])))
+	lbound := int(int32(binary.LittleEndian.Uint32(payload[16:])))
+	if n < 0 || n > 4096 {
+		return nil, fmt.Errorf("text[] 元素数非法: %d", n)
+	}
+	if lbound != 1 {
+		return nil, fmt.Errorf("text[] 下界非法: %d", lbound)
+	}
+	// 元素数据区起点 = MAXALIGN(sizeof(ArrayType)+2*4*ndim) = 24（含 4B varlena 头），
+	// payload 内偏移 20。
+	pos := 20
+	for i := 0; i < n; i++ {
+		if pos >= len(payload) {
+			return nil, fmt.Errorf("setconfig 第 %d 个元素越界", i)
+		}
+		// v1.4.4（八审 P2）：text typalign='i'(4)。4B 头元素起点须按 4 对齐，与
+		// datatype.DecodeArray 的 text[] 分支一致（PG array.h "Individual items in
+		// the array are aligned as specified by the array element type"）；1B 短
+		// varlena（首字节 LSB=1）紧密排列不对齐。旧实现 pos+=size 漏对齐，配置值
+		// >126B（4B 头）且长度非 4 倍数时，后续元素整体错位 → 解析失败/乱码。
+		if payload[pos]&1 == 0 {
+			pos = (pos + 3) &^ 3
+		}
+		k, size, doff, dlen := datatype.VarlenaParse(payload, pos)
+		if k == "" || k == datatype.VARLENA_EXTERNAL || pos+size > len(payload) || doff+dlen > len(payload) {
+			return nil, fmt.Errorf("setconfig 第 %d 个元素越界", i)
+		}
+		out = append(out, charset.DecodeBytes(payload[doff:doff+dlen]))
+		pos += size
+	}
+	return out, nil
+}
+
+// loadDatabaseNames 从 global/1262 的 oid+datname 前缀读取数据库 OID 映射。
+func loadDatabaseNames(root string, version int, isKB bool, ps int) map[uint32]string {
+	out := map[uint32]string{}
+	path := sharedCatalogPath(root, catalog.PG_DATABASE_RELFILE,
+		map[string]bool{"pg_database": true, "sys_database": true}, ps)
+	if path == "" {
+		return out
+	}
+	layout := []datatype.ColLen{{AttLen: 4, AttAlign: "i"}, {AttLen: 64, AttAlign: "c"}}
+	for tup := range engine.IterSysTuples(path, version, isKB) {
+		if !tup.IsLive() {
+			continue
+		}
+		nulls := tup.GetNulls()
+		if tup.TInfomask&heapHasOid != 0 {
+			nulls = append([]bool{false}, nulls...)
+		}
+		fields, badCol := datatype.ExtractFieldsDirectEx(tup.Raw, tup.THoff, nulls, layout)
+		if badCol >= 0 || len(fields) < 2 || fields[0] == nil || fields[1] == nil || len(*fields[0]) < 4 {
+			continue
+		}
+		name := datatype.CString(*fields[1], 0)
+		if name != "" {
+			out[binary.LittleEndian.Uint32(*fields[0])] = name
+		}
+	}
+	return out
 }
 
 // authidTailIndexes：从布局尾部锚定 rolpassword / rolvaliduntil 的下标。
@@ -500,27 +694,42 @@ func validAuthidLayout(l []datatype.ColLen) bool {
 	return true
 }
 
-func validAuthMembersLayout(l []datatype.ColLen) bool {
-	if len(l) < 5 {
-		return false
+// authMembersShape：校验系统目录布局是否为 pg_auth_members 形状，
+// 返回字段起点 base（1 = 布局带前导 oid 槽）与是否含 PG16 inherit/set 列。
+//
+// v1.4.3（五审 P1·金仓 V8R6 实库）：PG12+ 的 pg_auth_members 物理列就是
+// roleid/member/grantor/admin（4 列，**无 oid 列**；金仓 _authmem 实测同形），
+// PG16+ 追加 inherit_option/set_option（6 列）。仅 hasoids 布局（PG<12）带
+// oid 前缀，形状为 5/7 列。旧实现把 len>=5 当唯一合法形状、并以"首列 4B"
+// 猜 oid 槽——4 列真布局被拒绝后回退到带 oid 的固定布局，base=1 使 Role
+// 读到 member、Member 读到 grantor，GRANT 方向整体错位。实库复现：
+// 真实 pg_stat_scan_tables→pg_monitor 被输出成 GRANT "pg_monitor" TO
+// "system"（system 是 grantor）。6 列布局也会因 admin 的 1B 锚点错位被误拒。
+//
+// admin 列恒为 1B bool 仍是必要锚点：金仓系统列（tableoid/cmax/xmax/cmin/
+// xmin/ctid）作为正 attnum 混入时形状必然不匹配，校验失败回退固定布局。
+func authMembersShape(l []datatype.ColLen) (base int, has16, ok bool) {
+	is4 := func(i int) bool { return l[i].AttLen == 4 && !l[i].IsVarlena }
+	is1 := func(i int) bool { return l[i].AttLen == 1 && !l[i].IsVarlena }
+	switch len(l) {
+	case 4: // PG12-15：roleid/member/grantor/admin
+		if is4(0) && is4(1) && is4(2) && is1(3) {
+			return 0, false, true
+		}
+	case 6: // PG16+：+inherit_option/set_option
+		if is4(0) && is4(1) && is4(2) && is1(3) && is1(4) && is1(5) {
+			return 0, true, true
+		}
+	case 5: // hasoids：oid/roleid/member/grantor/admin
+		if is4(0) && is4(1) && is4(2) && is4(3) && is1(4) {
+			return 1, false, true
+		}
+	case 7: // hasoids + PG16
+		if is4(0) && is4(1) && is4(2) && is4(3) && is1(4) && is1(5) && is1(6) {
+			return 1, true, true
+		}
 	}
-	off := 0
-	if l[0].AttLen == 4 && !l[0].IsVarlena {
-		off = 1
-	}
-	// v1.0.65 修复（P1-4）：在 roleid/member/grantor 全 4B 之上增加 admin 1B bool
-	// 锚点。旧判据只查前三个 4B——金仓 V8/V9 系统列（tableoid/cmax/xmax/cmin/
-	// xmin/ctid）作为正 attnum 混入 TableLayout 时，[tableoid,cmax,xmax] 恰好全 4B
-	// 通过校验，cmax/xmax 被当成 roleid/member 解析（通常为 0 → 成员关系被
-	// Role!=0 && Member!=0 过滤而静默全丢；有更新残留时产出垃圾 GRANT）。
-	// admin 列恒为 1B bool，含系统列的布局必然在此失败并回退固定布局。
-	if len(l) < off+4 {
-		return false
-	}
-	if l[off].AttLen != 4 || l[off+1].AttLen != 4 || l[off+2].AttLen != 4 {
-		return false
-	}
-	return l[off+3].AttLen == 1
+	return 0, false, false
 }
 
 // heapHasOid：HeapTupleHeader.t_infomask 的 HEAP_HASOID 位（PG<12 / 金仓 V8 的
@@ -541,10 +750,12 @@ func fixedAuthidLayout() []datatype.ColLen {
 	}
 }
 
-// fixedAuthMembersLayout：[oid][roleid][member][grantor][admin]（PG16+ 追加 inherit/set）
+// fixedAuthMembersLayout：[roleid][member][grantor][admin]（PG16+ 追加 inherit/set）。
+// v1.4.3（五审 P1）：PG12+ 与金仓的 pg_auth_members 物理上**没有 oid 列**，
+// 旧固定布局多补一个 oid 槽导致字段整体错位（GRANT 方向反了）。
 func fixedAuthMembersLayout(has16 bool) []datatype.ColLen {
 	l := []datatype.ColLen{
-		{AttLen: 4, IsVarlena: false, AttAlign: "i"}, {AttLen: 4, IsVarlena: false, AttAlign: "i"}, {AttLen: 4, IsVarlena: false, AttAlign: "i"}, {AttLen: 4, IsVarlena: false, AttAlign: "i"}, {AttLen: 1, IsVarlena: false, AttAlign: "c"},
+		{AttLen: 4, IsVarlena: false, AttAlign: "i"}, {AttLen: 4, IsVarlena: false, AttAlign: "i"}, {AttLen: 4, IsVarlena: false, AttAlign: "i"}, {AttLen: 1, IsVarlena: false, AttAlign: "c"},
 	}
 	if has16 {
 		l = append(l, datatype.ColLen{AttLen: 1, IsVarlena: false, AttAlign: "c"}, datatype.ColLen{AttLen: 1, IsVarlena: false, AttAlign: "c"})
@@ -598,9 +809,9 @@ func GenRolesDDL(rs *RoleSet, withPassword bool) (string, []string) {
 		sb.WriteString("-- 目标实例自带同名角色，无需重建。\n")
 	}
 
-	// 成员关系（角色名排序，输出稳定）。
-	// 被授予方是内置角色时跳过（目标实例的既定状态，重复授予无意义且可能因权限失败）；
-	// 授予方是内置角色（如 GRANT pg_read_all_data TO app）必须保留——这是真实的权限委派。
+	// 成员关系全部保留：内置角色只跳过 CREATE ROLE，不跳过成员关系。
+	// 例如 GRANT pg_read_all_data TO app 是真实权限委派；内置角色作为被授予方
+	// 时也不能跳过（源库可能撤销了 initdb 默认成员关系，目标端需要同步）。
 	type grant struct{ role, member, line string }
 	var grants []grant
 	missing := 0
@@ -609,9 +820,6 @@ func GenRolesDDL(rs *RoleSet, withPassword bool) (string, []string) {
 		mn, ok2 := names[m.Member]
 		if !ok1 || !ok2 {
 			missing++
-			continue
-		}
-		if r, ok := byOID[m.Member]; ok && IsSystemRole(r) {
 			continue
 		}
 		g := "GRANT " + engine.QuoteName(rn) + " TO " + engine.QuoteName(mn)
@@ -646,6 +854,58 @@ func GenRolesDDL(rs *RoleSet, withPassword bool) (string, []string) {
 	}
 	if missing > 0 {
 		notes = append(notes, fmt.Sprintf("%d 条成员关系引用了未导出的角色 OID（已跳过）", missing))
+	}
+	// ---- 角色/数据库 GUC（pg_db_role_setting，relfilenode 2964）----
+	if len(rs.Settings) > 0 {
+		rows := append([]RoleDatabaseSetting(nil), rs.Settings...)
+		sort.SliceStable(rows, func(i, j int) bool {
+			if rows[i].SetRole != rows[j].SetRole {
+				return rows[i].SetRole < rows[j].SetRole
+			}
+			return rows[i].SetDatabase < rows[j].SetDatabase
+		})
+		sb.WriteString("\n-- 角色/数据库 GUC（pg_db_role_setting）\n")
+		missingSettings := 0
+		for _, row := range rows {
+			if row.SetRole == 0 && row.SetDatabase == 0 {
+				missingSettings++
+				continue
+			}
+			scope := ""
+			if row.SetRole != 0 {
+				rn, ok := names[row.SetRole]
+				if !ok {
+					missingSettings++
+					continue
+				}
+				scope = "ROLE " + engine.QuoteName(rn)
+				if row.SetDatabase != 0 {
+					dn, ok := rs.DatabaseNames[row.SetDatabase]
+					if !ok {
+						missingSettings++
+						continue
+					}
+					scope += " IN DATABASE " + engine.QuoteName(dn)
+				}
+			} else {
+				dn, ok := rs.DatabaseNames[row.SetDatabase]
+				if !ok {
+					missingSettings++
+					continue
+				}
+				scope = "DATABASE " + engine.QuoteName(dn)
+			}
+			for _, s := range row.Settings {
+				eq := strings.IndexByte(s, '=')
+				if eq <= 0 {
+					continue
+				}
+				sb.WriteString("ALTER " + scope + " SET " + engine.QuoteName(s[:eq]) + " = " + SQLLiteral(s[eq+1:]) + ";\n")
+			}
+		}
+		if missingSettings > 0 {
+			notes = append(notes, fmt.Sprintf("%d 条 GUC 设置引用了未导出的角色/数据库 OID（已跳过）", missingSettings))
+		}
 	}
 	return sb.String(), notes
 }

@@ -17,7 +17,7 @@ func TestV126NormalizeUnderscoreAliases(t *testing.T) {
 		// 原有别名回归锚
 		"utf8": "utf-8", "utf_8": "utf-8", "UTF-8": "utf-8",
 		"latin1": "latin1", "sql_ascii": "latin1", "SQL_ASCII": "latin1",
-		"gbk": "gbk", "gb2312": "gbk", "936": "gbk", "gb18030": "gb18030",
+		"gbk": "gbk", "gb2312": "gb2312", "936": "gbk", "gb18030": "gb18030",
 		// 规范名原样
 		"euc-cn": "euc-cn", "sjis": "sjis", "big5": "big5", "uhc": "uhc", "johab": "johab",
 	}

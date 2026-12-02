@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"pg2sql/internal/charset"
+	"pg2sql/internal/config"
 	"pg2sql/internal/datatype"
 	"pg2sql/internal/engine"
 	"pg2sql/internal/logx"
@@ -66,22 +67,9 @@ func DetectPgVersion(datadir string) int {
 	return 0
 }
 
+// IsKingbaseDatadir：v1.4.2（审计冗余）唯一实现在 config，避免判定口径漂移。
 func IsKingbaseDatadir(datadir string) bool {
-	d, _ := filepath.Abs(datadir)
-	for range 6 {
-		if _, err := os.Stat(filepath.Join(d, "SYS_VERSION")); err == nil {
-			return true
-		}
-		if _, err := os.Stat(filepath.Join(d, "PG_VERSION")); err == nil {
-			return false
-		}
-		parent := filepath.Dir(d)
-		if parent == d {
-			break
-		}
-		d = parent
-	}
-	return false
+	return config.IsKingbaseDatadir(datadir)
 }
 
 // ---------- 布局常量 ----------
@@ -175,28 +163,21 @@ func indexIndkey(f *[]byte) []int {
 		return nil
 	}
 	b := *f
-	var content []byte
-	if len(b) >= 4 && b[0]&1 == 0 {
-		content = b[4:] // 4B varlena 头（vl_len_）
-	} else {
-		if len(b) < 2 {
-			return nil
-		}
-		content = b[1:] // 1B varlena 头
-	}
-	if len(content) < 20 {
+	kind, total, payloadOff, payloadLen := datatype.VarlenaParse(b, 0)
+	if kind != datatype.VARLENA_1B && kind != datatype.VARLENA_4B {
 		return nil
 	}
-	dim1 := int(binary.LittleEndian.Uint32(content[12:16]))
-	if dim1 < 0 || dim1 > 32 {
+	if total > len(b) {
 		return nil
 	}
-	vals := content[20:]
-	atts := make([]int, 0, dim1)
-	for i := 0; i < dim1 && i*2+2 <= len(vals); i++ {
-		// 0 = 表达式键位（indexprs 顺序对应），必须保留位置；
-		// 过滤会破坏 [0]/[0,0]/[2,0] 等表达式/混合索引的键序（v1.0.51 修复）
-		atts = append(atts, int(int16(binary.LittleEndian.Uint16(vals[i*2:]))))
+	content := b[payloadOff : payloadOff+payloadLen]
+	count, ok := vectorElementCount(content, 2)
+	if !ok || count > 32 {
+		return nil
+	}
+	atts := make([]int, count)
+	for i := range atts {
+		atts[i] = int(int16(binary.LittleEndian.Uint16(content[20+i*2:])))
 	}
 	return atts
 }
@@ -205,20 +186,13 @@ func indexIndkey(f *[]byte) []int {
 // 布局：[0:4) ndim=1 [4:8) dataoffset [8:12) elemtype [12:16) dim1 [16:20) lb [20:) 元素（2B）。
 // v1.0.63（B-7）：pg_constraint.conkey 用。
 func attrNumVector(payload []byte) []int32 {
-	if len(payload) < 20 {
+	count, ok := vectorElementCount(payload, 2)
+	if !ok {
 		return nil
 	}
-	dim1 := int(int32(binary.LittleEndian.Uint32(payload[12:16])))
-	if dim1 <= 0 || dim1 > 4000 {
-		return nil
-	}
-	vals := payload[20:]
-	out := make([]int32, 0, dim1)
-	for i := 0; i < dim1 && i*2+2 <= len(vals); i++ {
-		out = append(out, int32(int16(binary.LittleEndian.Uint16(vals[i*2:]))))
-	}
-	if len(out) == 0 {
-		return nil
+	out := make([]int32, count)
+	for i := range out {
+		out[i] = int32(int16(binary.LittleEndian.Uint16(payload[20+i*2:])))
 	}
 	return out
 }
@@ -226,22 +200,26 @@ func attrNumVector(payload []byte) []int32 {
 // parseOidVector：oidvector 的 payload（已去 varlena 头）→ []uint32。
 // 头部同 int2vector，元素为 4 字节 OID。v1.0.63（B-7）：pg_constraint.conexclop 用。
 func parseOidVector(payload []byte) []uint32 {
-	if len(payload) < 20 {
+	count, ok := vectorElementCount(payload, 4)
+	if !ok {
 		return nil
 	}
-	dim1 := int(int32(binary.LittleEndian.Uint32(payload[12:16])))
-	if dim1 <= 0 || dim1 > 4000 {
-		return nil
-	}
-	vals := payload[20:]
-	out := make([]uint32, 0, dim1)
-	for i := 0; i < dim1 && i*4+4 <= len(vals); i++ {
-		out = append(out, binary.LittleEndian.Uint32(vals[i*4:]))
-	}
-	if len(out) == 0 {
-		return nil
+	out := make([]uint32, count)
+	for i := range out {
+		out[i] = binary.LittleEndian.Uint32(payload[20+i*4:])
 	}
 	return out
+}
+
+func vectorElementCount(payload []byte, width int) (int, bool) {
+	if len(payload) < 20 || binary.LittleEndian.Uint32(payload[:4]) != 1 {
+		return 0, false
+	}
+	count := int64(int32(binary.LittleEndian.Uint32(payload[12:16])))
+	if count <= 0 || count > 4000 || count > int64((len(payload)-20)/width) || 20+count*int64(width) != int64(len(payload)) {
+		return 0, false
+	}
+	return int(count), true
 }
 
 // indexFields：解析 pg_index/sys_index 行，提取 indrelid、indisprimary、indkey。
@@ -537,7 +515,7 @@ func ClassFields(tup *engine.HeapTuple, version int) *ClassRow {
 	if reltoastF != nil && len(*reltoastF) >= 4 {
 		toastRelID = binary.LittleEndian.Uint32(*reltoastF)
 	}
-	natts := 0
+	natts := -1
 	if version >= 18 {
 		// B5 修复：PG18+ 布局新增 relallfrozen，relkind=fields[17]、relnatts=fields[18]；
 		// 原实现两分支共用 fields[17]（=relkind，1 字节），len>=2 检查失败 → natts 恒 0，
@@ -694,11 +672,43 @@ func detectPgAttribute(directory string, standardOID int, targetOID uint32, page
 	return ""
 }
 
+// ProbeDirPageSize：探测目录所属集群的 BLCKSZ（8K/16K/32K）。
+//
+// v1.4.3（三审 E2）：dbDir 可能是集簇根（resolveDbDir 在 --datadir 未带
+// DBOID 时返回根目录），此时目录文件在 base/<dboid>/ 下，旧实现直接返回
+// 8192——16K/32K 集群的 CLOG 段大小与每段事务数会按 8K 解释，xid 跨段
+// 后事务状态错位。现补扫 base/*/ 下的 pg_class(1259)/pg_type(1247)；
+// 全部探测失败才退回 8192。
 func ProbeDirPageSize(dbDir string) int {
+	if dbDir == "" {
+		return 8192
+	}
+	try := func(p string) (int, bool) {
+		ps, err := engine.ProbePageSizeWithError(p)
+		if err != nil || ps <= 0 {
+			return 0, false
+		}
+		return ps, true
+	}
 	for _, oid := range []int{1249, 1259, 1247, 1260, 2615, 1262} {
 		p := filepath.Join(dbDir, strconv.Itoa(oid))
 		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() >= 8192 {
-			return engine.ProbePageSize(p)
+			if ps, ok := try(p); ok {
+				return ps
+			}
+		}
+	}
+	for _, pattern := range []string{
+		filepath.Join(dbDir, "base", "*", "1259"),
+		filepath.Join(dbDir, "base", "*", "1247"),
+	} {
+		matches, _ := filepath.Glob(pattern) // Glob 结果本身按字典序
+		for _, p := range matches {
+			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() >= 8192 {
+				if ps, ok := try(p); ok {
+					return ps
+				}
+			}
 		}
 	}
 	return 8192
@@ -1127,8 +1137,7 @@ func BuildTypeNameMap(dbDir string) map[uint32]string {
 	if version == 0 {
 		version = 12
 	}
-	isKB := IsKingbaseDatadir(dbDir)
-	for tup := range engine.IterSysTuples(path, version, isKB) {
+	for tup := range engine.IterSysTuples(path, version, IsKingbaseDatadir(dbDir)) {
 		nulls := tup.GetNulls()
 		fields := datatype.ExtractFieldsDirect(tup.Raw, tup.THoff, nulls, []datatype.ColLen{{AttLen: 4, IsVarlena: false, AttAlign: "i"}, {AttLen: 64, IsVarlena: false, AttAlign: "c"}})
 		if len(fields) < 2 || fields[0] == nil || fields[1] == nil {
@@ -1138,11 +1147,6 @@ func BuildTypeNameMap(dbDir string) map[uint32]string {
 		name := datatype.CString(*fields[1], 0)
 		if oid != 0 && name != "" {
 			typeMap[oid] = name
-		}
-	}
-	if isKB {
-		if _, ok := typeMap[4659]; ok {
-			typeMap[4659] = "numeric"
 		}
 	}
 	return typeMap
@@ -1649,6 +1653,42 @@ func mergeClassCands(cands []classCand) []*ClassRow {
 	return rows
 }
 
+// primaryKeyInfoFromFields 提取本地主键约束名与延迟语义。conparentid!=0 的克隆行
+// 由分区父表继承，不能作为子表的独立主键元数据。
+func primaryKeyInfoFromFields(f map[string][]byte) (MetaPrimaryKeyJSON, bool) {
+	if engine.FByte(f, "contype") != 'p' || engine.FU32(f, "conrelid") == 0 || engine.FU32(f, "conparentid") != 0 {
+		return MetaPrimaryKeyJSON{}, false
+	}
+	return MetaPrimaryKeyJSON{
+		Name:       engine.FCstr(f, "conname"),
+		Deferrable: engine.FBool(f, "condeferrable"),
+		Deferred:   engine.FBool(f, "condeferred"),
+	}, true
+}
+
+func collectPrimaryKeyInfos(dbDir string, version int, isKB bool, pageSize int) map[uint32]MetaPrimaryKeyJSON {
+	out := map[uint32]MetaPrimaryKeyJSON{}
+	path := engine.DetectSysFile(dbDir, 2606, map[string]bool{"pg_constraint": true, "sys_constraint": true}, pageSize)
+	if path == "" {
+		return out
+	}
+	cols := engine.NamedTableLayout(dbDir, 2606, version, isKB)
+	if len(cols) == 0 {
+		return out
+	}
+	for tup := range engine.IterSysTuples(path, version, isKB) {
+		if !tup.IsLive() {
+			continue
+		}
+		f, _ := engine.ParseNamedTuple(tup, cols, false, false)
+		pk, ok := primaryKeyInfoFromFields(f)
+		if ok {
+			out[engine.FU32(f, "conrelid")] = pk
+		}
+	}
+	return out
+}
+
 func AutoDiscoverAllTables(dbDir string, pageSize int) (string, []*engine.TableMeta) {
 	if pageSize == 0 {
 		pageSize = ProbeDirPageSize(dbDir)
@@ -1690,6 +1730,7 @@ func AutoDiscoverAllTables(dbDir string, pageSize int) (string, []*engine.TableM
 	if len(classEntries) == 0 {
 		return dbName, nil
 	}
+	primaryKeyInfos := collectPrimaryKeyInfos(dbDir, version, isKB, pageSize)
 	// OID -> relfilenode 映射：TOAST 路径推导用（reltoastrelid 是 OID，
 	// TRUNCATE/重建过的表其 relfilenode != OID，磁盘文件名按 relfilenode 命名）。
 	rfByOID := map[uint32]uint32{}
@@ -1742,6 +1783,11 @@ func AutoDiscoverAllTables(dbDir string, pageSize int) (string, []*engine.TableM
 				Identity:     ar.AttIdentity,
 				Collation:    ar.AttCollation,
 				TXmin:        ar.TXmin,
+			}
+			// v1.4.3（四审 P1）：快速默认值快照（PG11+ ADD COLUMN ... DEFAULT）。
+			// 结构校验失败时解析返回 nil，旧行该列退化为 NULL（宁可少值不输出错值）。
+			if ar.AttHasMissing {
+				cd.Missing = datatype.MissingElemFromArray(ar.AttMissingVal, ar.AttTypID, ar.AttLen)
 			}
 			k := attKey{ar.AttRelID, ar.AttNum}
 			if old, ok := best[k]; ok {
@@ -1824,13 +1870,13 @@ func AutoDiscoverAllTables(dbDir string, pageSize int) (string, []*engine.TableM
 	seen := map[uint32]bool{}
 	for _, row := range classEntries {
 		cols := attByRel[row.OID]
-		if len(cols) == 0 {
+		if len(cols) == 0 && (attPath == "" || row.RelNatts != 0) {
 			continue
 		}
 		sort.Slice(cols, func(a, b int) bool { return cols[a].AttNum < cols[b].AttNum })
 		schema := nsMap[row.RelNamespace]
 		if schema == "" {
-			schema = "public"
+			logx.ErrorExit(fmt.Sprintf("pg_namespace 缺失或不可读：关系 OID %d 的 namespace OID %d 无法解析，已中止以避免误归入 public", row.OID, row.RelNamespace))
 		}
 		pkCols := pkByRel[row.OID]
 		pkNames := make([]string, 0, len(pkCols))
@@ -1864,9 +1910,14 @@ func AutoDiscoverAllTables(dbDir string, pageSize int) (string, []*engine.TableM
 			ChildOIDs:       inhChildren[row.OID],
 			RelPages:        row.RelPages,
 			RelTuples:       row.RelTuples,
+			RelNatts:        row.RelNatts,
 			Shared:          row.RelShared,
 			DbDir:           dbDir,
 			PgVersion:       version,
+		}
+		registerPrimaryKey(schema, row.RelName, nil)
+		if pk, ok := primaryKeyInfos[row.OID]; ok {
+			registerPrimaryKey(schema, row.RelName, &pk)
 		}
 		// v1.0.52：分区字段填充
 		if pm != nil {
@@ -1922,6 +1973,194 @@ func AutoDiscoverAllTables(dbDir string, pageSize int) (string, []*engine.TableM
 }
 
 // ---------- meta.json 加载/导出 ----------
+
+// MetaPrimaryKeyJSON 保存主键约束本身，而不只是其列名。旧 meta.json 没有该字段时
+// 仍保留原来的内联 PRIMARY KEY 行为，并由 app 层登记明确的语义缺失 skip。
+type MetaPrimaryKeyJSON struct {
+	Name       string `json:"name"`
+	Deferrable bool   `json:"deferrable"`
+	Deferred   bool   `json:"deferred"`
+}
+
+// MetaTypeDefJSON 保存 pg_type 的关键定义。Schema 单独持久化，避免 catalog-json
+// 往返后只剩裸类型名、无法创建或定位非 public 的枚举/域/复合类型。
+type MetaTypeDefJSON struct {
+	OID           uint32 `json:"oid"`
+	Name          string `json:"name"`
+	Schema        string `json:"schema"`
+	Nsp           uint32 `json:"namespace_oid,omitempty"`
+	Len           int    `json:"len"`
+	ByVal         bool   `json:"by_val"`
+	Type          byte   `json:"type"`
+	Category      byte   `json:"category"`
+	Elem          uint32 `json:"elem,omitempty"`
+	Array         uint32 `json:"array,omitempty"`
+	Input         uint32 `json:"input,omitempty"`
+	Base          uint32 `json:"base,omitempty"`
+	Align         byte   `json:"align"`
+	TypRelid      uint32 `json:"typrelid,omitempty"`
+	NotNull       bool   `json:"not_null"`
+	TypDefault    string `json:"typdefault,omitempty"`
+	TypDefaultBin string `json:"typdefaultbin,omitempty"`
+}
+
+type MetaEnumMemberJSON struct {
+	MemberOID uint32  `json:"member_oid"`
+	Label     string  `json:"label"`
+	SortOrder float32 `json:"sort_order"`
+}
+
+// MetaCompositeAttrJSON 同时服务 DDL 与数据解码：Dropped 属性不输出为字段，但保留
+// 其 attnum 槽位，供复合 datum 按原始物理布局解码。
+type MetaCompositeAttrJSON struct {
+	AttRelID     uint32 `json:"attrelid"`
+	AttName      string `json:"name"`
+	AttTypID     uint32 `json:"type_oid"`
+	AttLen       int    `json:"len"`
+	AttNum       int    `json:"attnum"`
+	AttTypMod    int    `json:"typmod"`
+	AttByVal     bool   `json:"attbyval"`
+	AttAlign     string `json:"attalign"`
+	AttStorage   string `json:"attstorage"`
+	AttNotNull   bool   `json:"attnotnull"`
+	AttIsDropped bool   `json:"dropped"`
+	AttGenerated string `json:"attgenerated,omitempty"`
+	AttIdentity  string `json:"attidentity,omitempty"`
+	AttCollation uint32 `json:"attcollation,omitempty"`
+	TXmin        uint32 `json:"txmin,omitempty"`
+}
+
+type MetaDomainCheckJSON struct {
+	Name string `json:"name"`
+	Expr string `json:"expr"`
+}
+
+// catalogJSONMeta 保存无法挂到 engine.TableMeta（本任务不允许修改 engine）的表级
+// 附加元数据。key 使用 schema.table，与 LoadMetaJSON 的表索引一致。
+var catalogJSONMeta struct {
+	sync.RWMutex
+	primaryKeys    map[string]*MetaPrimaryKeyJSON
+	identity       map[string]map[int]string
+	loadedTables   map[*engine.TableMeta]bool
+	domainChecks   map[string][]MetaDomainCheckJSON
+	domainChecksOK bool
+}
+
+func registerPrimaryKey(schema, table string, pk *MetaPrimaryKeyJSON) {
+	catalogJSONMeta.Lock()
+	defer catalogJSONMeta.Unlock()
+	if catalogJSONMeta.primaryKeys == nil {
+		catalogJSONMeta.primaryKeys = map[string]*MetaPrimaryKeyJSON{}
+	}
+	key := schema + "." + table
+	if pk == nil {
+		delete(catalogJSONMeta.primaryKeys, key)
+		return
+	}
+	cp := *pk
+	catalogJSONMeta.primaryKeys[key] = &cp
+}
+
+// PrimaryKeyFor 返回 catalog-json 或目录扫描保存的主键约束元数据。
+func PrimaryKeyFor(tm *engine.TableMeta) *MetaPrimaryKeyJSON {
+	if tm == nil {
+		return nil
+	}
+	catalogJSONMeta.RLock()
+	defer catalogJSONMeta.RUnlock()
+	if pk := catalogJSONMeta.primaryKeys[tm.Schema+"."+tm.RelName]; pk != nil {
+		cp := *pk
+		return &cp
+	}
+	return nil
+}
+
+func clearTableIdentityOptions(schema, table string) {
+	catalogJSONMeta.Lock()
+	defer catalogJSONMeta.Unlock()
+	delete(catalogJSONMeta.identity, schema+"."+table)
+}
+
+func markCatalogJSONTable(tm *engine.TableMeta) {
+	catalogJSONMeta.Lock()
+	defer catalogJSONMeta.Unlock()
+	if catalogJSONMeta.loadedTables == nil {
+		catalogJSONMeta.loadedTables = map[*engine.TableMeta]bool{}
+	}
+	catalogJSONMeta.loadedTables[tm] = true
+}
+
+// IsCatalogJSONTable 标识 tm 是否由 LoadMetaJSON 创建，用于只对离线文件启用
+// “类型 schema 未知则失败关闭”，避免影响目录模式和直接构造的测试元数据。
+func IsCatalogJSONTable(tm *engine.TableMeta) bool {
+	if tm == nil {
+		return false
+	}
+	catalogJSONMeta.RLock()
+	defer catalogJSONMeta.RUnlock()
+	return catalogJSONMeta.loadedTables[tm]
+}
+
+func registerIdentityOptions(schema, table string, attnum int, options string) {
+	catalogJSONMeta.Lock()
+	defer catalogJSONMeta.Unlock()
+	if catalogJSONMeta.identity == nil {
+		catalogJSONMeta.identity = map[string]map[int]string{}
+	}
+	key := schema + "." + table
+	if options == "" {
+		if cols := catalogJSONMeta.identity[key]; cols != nil {
+			delete(cols, attnum)
+		}
+		return
+	}
+	if catalogJSONMeta.identity[key] == nil {
+		catalogJSONMeta.identity[key] = map[int]string{}
+	}
+	catalogJSONMeta.identity[key][attnum] = options
+}
+
+func identitySequenceForTable(tm *engine.TableMeta, attnum int) *SequenceInfo {
+	if tm == nil || tm.DbDir == "" || tm.OID == 0 {
+		return nil
+	}
+	for _, si := range SequencesCached(tm.DbDir, tm.PgVersion, tm.IsKB) {
+		if si.Internal && si.OwnerRel == tm.OID && si.OwnerAtt == attnum {
+			return si
+		}
+	}
+	return nil
+}
+
+// IdentityOptionsFor 优先返回 meta.json 持久化的完整选项；目录模式再查内部序列。
+func IdentityOptionsFor(tm *engine.TableMeta, attnum int) string {
+	if tm == nil {
+		return ""
+	}
+	catalogJSONMeta.RLock()
+	options := catalogJSONMeta.identity[tm.Schema+"."+tm.RelName][attnum]
+	catalogJSONMeta.RUnlock()
+	if options != "" {
+		return options
+	}
+	if si := identitySequenceForTable(tm, attnum); si != nil && si.HasAttrs {
+		return si.IdentityOptionsSQL()
+	}
+	return ""
+}
+
+// CatalogDomainChecks 返回 catalog-json 持久化的域 CHECK；bool=false 表示旧文件
+// 没有该元数据，不能把“未知”误当成“已扫描但没有 CHECK”。
+func CatalogDomainChecks() (map[string][]MetaDomainCheckJSON, bool) {
+	catalogJSONMeta.RLock()
+	defer catalogJSONMeta.RUnlock()
+	out := make(map[string][]MetaDomainCheckJSON, len(catalogJSONMeta.domainChecks))
+	for oid, checks := range catalogJSONMeta.domainChecks {
+		out[oid] = append([]MetaDomainCheckJSON(nil), checks...)
+	}
+	return out, catalogJSONMeta.domainChecksOK
+}
+
 type MetaColumnJSON struct {
 	Name       string `json:"name"`
 	TypeOID    int    `json:"type_oid"`
@@ -1938,22 +2177,349 @@ type MetaColumnJSON struct {
 	// SET DEFAULT <expr>（PG 对 GENERATED ALWAYS AS 列拒绝 SET DEFAULT，
 	// 回灌报错）。omitempty 兼容旧 meta.json（缺省视为普通列）。
 	AttGenerated string `json:"attgenerated,omitempty"`
+	// v1.4.0（六审 N4）：IDENTITY 语义与已解析排序规则限定名随 meta 持久化——
+	// 往返后 IDENTITY 列不再退化成普通列、COLLATE 不再因 DbDir 为空而丢失。
+	Identity      string `json:"identity,omitempty"`
+	CollationName string `json:"collation_name,omitempty"`
+	// IdentityOptions 是 CREATE TABLE 中 IDENTITY 后可直接追加的完整序列选项。
+	// 旧文件缺省时 app 层会显式登记 identity_options_unresolved。
+	IdentityOptions string `json:"identity_options,omitempty"`
+	// v1.4.3（四审 P1）：atthasmissing 快速默认值随 meta 持久化（[]byte → base64）。
+	// 缺失时旧行该列退化为 NULL，与修复前行为一致；omitempty 兼容旧 meta.json。
+	Missing []byte `json:"missing,omitempty"`
 }
 
 type MetaTableJSON struct {
-	Schema       string           `json:"schema"`
-	Table        string           `json:"table"`
-	RelFileNode  uint32           `json:"relfilenode"`
-	ToastRelID   uint32           `json:"toastrelid"`
-	ToastRelFile uint32           `json:"toastrelfile,omitempty"`
-	PrimaryKey   any              `json:"primary_key"`
-	Columns      []MetaColumnJSON `json:"columns"`
+	Schema string `json:"schema"`
+	Table  string `json:"table"`
+	// v1.4.1（N4 回归）：pg_class.oid 随 meta 持久化。catalog-json 单文件模式往返后，
+	// 下游 buildOIDIndex（run.go）按 t.OID 建索引、partitionLeaves/exportPartitionTreeDDL
+	// 按 ChildOIDs 反查子表——此前 tm.OID 恒为 0，索引为空，子表匹配全失败，分区父表
+	// 静默产出 0 行。omitempty 兼容旧 meta.json（缺省回 0，行为同修复前）。
+	OID            uint32              `json:"oid,omitempty"`
+	RelFileNode    uint32              `json:"relfilenode"`
+	ToastRelID     uint32              `json:"toastrelid"`
+	ToastRelFile   uint32              `json:"toastrelfile,omitempty"`
+	PrimaryKey     any                 `json:"primary_key"`
+	PrimaryKeyMeta *MetaPrimaryKeyJSON `json:"primary_key_meta,omitempty"`
+	Columns        []MetaColumnJSON    `json:"columns"`
+	// v1.4.0（六审 N4）：表级语义字段持久化——往返后分区父表不再退化成普通表
+	//（PARTITION BY 丢失会导致子表 PARTITION OF 回灌必失败）、UNLOGGED/TOAST
+	// 语义保留、分区键/边界可还原。omitempty 兼容旧 meta.json。
+	RelKind        string   `json:"rel_kind,omitempty"`
+	Persistence    string   `json:"persistence,omitempty"`
+	TableSpace     uint32   `json:"tablespace,omitempty"`
+	PartStrat      string   `json:"part_strat,omitempty"`
+	PartKeyCols    []int    `json:"part_key_cols,omitempty"`
+	PartExprs      []string `json:"part_exprs,omitempty"`
+	PartBound      string   `json:"part_bound,omitempty"`
+	PartBoundFail  bool     `json:"part_bound_fail,omitempty"`
+	PartParent     uint32   `json:"part_parent,omitempty"`
+	PartParentQual string   `json:"part_parent_qual,omitempty"`
+	HasToast       bool     `json:"has_toast,omitempty"`
+	ChildOIDs      []uint32 `json:"child_oids,omitempty"`
+	// v1.4.3（四审 P2）：pg_class 统计快照随 meta 持久化，--catalog-json 单文件模式
+	// 往返后完整性自检（行数/页数对照）不再因统计缺失而静默降级为 nostats。
+	// omitempty 兼容旧 meta.json（缺省 = -1/0 视为未分析，与修复前一致）。
+	RelPages  int32   `json:"relpages,omitempty"`
+	RelTuples float32 `json:"reltuples,omitempty"`
+	// v1.4.4（八审 P1）：relnatts 随 meta 持久化，--catalog-json 往返后 export 仍
+	// 知道 catalog 已按权威 relnatts 过滤幽灵列，不再按数据行 natts 误删 ADD COLUMN
+	// 可空尾列。omitempty 兼容旧 meta.json（缺省 0 = 保留数据行截断兜底）。
+	RelNatts int `json:"relnatts,omitempty"`
+}
+
+// v1.4.3（三审 M1）：catalog-json 必须持久化全部 reg* 反查表，否则单文件/离线
+// 导出会把 regclass/regproc/regprocedure/regoper/regoperator/regconfig/
+// regdictionary/regrole/regcollation/regtype 退化成裸 OID 或丢失 schema 前缀。
+type MetaRegProcJSON struct {
+	Name    string   `json:"name"`
+	Nsp     uint32   `json:"nsp,omitempty"`
+	Args    []uint32 `json:"args,omitempty"`
+	NameDup bool     `json:"name_dup,omitempty"`
+}
+
+type MetaRegOperJSON struct {
+	Name  string `json:"name"`
+	Nsp   uint32 `json:"nsp,omitempty"`
+	Kind  string `json:"kind,omitempty"`
+	Left  uint32 `json:"left,omitempty"`
+	Right uint32 `json:"right,omitempty"`
+}
+
+type MetaRegNamedJSON struct {
+	Name string `json:"name"`
+	Nsp  uint32 `json:"nsp,omitempty"`
+}
+
+// MetaRangeJSON：自定义 range/multirange 定义随 meta.json 持久化（v1.4.4 十审 P2）。
+// 键为 range 类型 OID 十进制字符串；子类型/关联 multirange 及 DDL 所需的
+// collation/subopc/canonical/subdiff 反查 OID 全部保留，单文件模式往返后
+// 数据解码与 CREATE TYPE AS RANGE 不再退化。
+type MetaRangeJSON struct {
+	Subtype    uint32 `json:"subtype"`
+	MultitypID uint32 `json:"multityp_id,omitempty"`
+	Collation  uint32 `json:"collation,omitempty"`
+	Subopc     uint32 `json:"subopc,omitempty"`
+	Canonical  uint32 `json:"canonical,omitempty"`
+	Subdiff    uint32 `json:"subdiff,omitempty"`
 }
 
 type MetaJSON struct {
-	Database  string          `json:"database"`
-	PgVersion int             `json:"pg_version"`
-	Tables    []MetaTableJSON `json:"tables"`
+	Database     string          `json:"database"`
+	PgVersion    int             `json:"pg_version"`
+	IsKB         bool            `json:"is_kb,omitempty"`
+	KbOracleMode bool            `json:"kb_oracle_mode,omitempty"`
+	KbMysqlMode  bool            `json:"kb_mysql_mode,omitempty"`
+	Tables       []MetaTableJSON `json:"tables"`
+	// v1.3.0（五审项2）：pg_type OID→类型名映射随 meta.json 持久化。此前 --export-meta
+	// 丢弃 TypeNames，--catalog-json 单文件模式往返后 tm.TypeNames 恒空，内置表覆盖
+	// 不到的自定义类型 DDL 落 "oid:N" 占位。键为 JSON 字符串（encoding/json 不支持
+	// 整型键），加载时转回 uint32。
+	TypeNames map[string]string `json:"type_names,omitempty"`
+	ProcNames map[string]string `json:"proc_names,omitempty"`
+	RoleMap   map[string]string `json:"role_map,omitempty"`
+	// v1.4.3（三审 M1）：reg* 反查表的完整持久化（键为 OID 十进制字符串）。
+	RegClassNames map[string]string           `json:"reg_class_names,omitempty"`
+	RegClassNsps  map[string]string           `json:"reg_class_namespaces,omitempty"`
+	RegNamespaces map[string]string           `json:"reg_namespaces,omitempty"`
+	RegProc       map[string]MetaRegProcJSON  `json:"reg_proc,omitempty"`
+	RegOper       map[string]MetaRegOperJSON  `json:"reg_oper,omitempty"`
+	RegConfig     map[string]MetaRegNamedJSON `json:"reg_config,omitempty"`
+	RegDict       map[string]MetaRegNamedJSON `json:"reg_dict,omitempty"`
+	RegColl       map[string]MetaRegNamedJSON `json:"reg_coll,omitempty"`
+	// 完整自定义类型定义及依赖数据。新增字段均可省略，兼容旧 meta.json。
+	TypeDefs       map[string]MetaTypeDefJSON         `json:"type_defs,omitempty"`
+	Enums          map[string][]MetaEnumMemberJSON    `json:"enums,omitempty"`
+	CompositeAttrs map[string][]MetaCompositeAttrJSON `json:"composite_attrs,omitempty"`
+	DomainChecks   map[string][]MetaDomainCheckJSON   `json:"domain_checks"`
+	RangeDefs      map[string]MetaRangeJSON           `json:"range_defs,omitempty"`
+}
+
+func installMetaTypeMetadata(meta *MetaJSON) {
+	defs := map[uint32]*datatype.TypeDef{}
+	nspNames := map[uint32]string{}
+	for key, src := range meta.TypeDefs {
+		oid, err := strconv.ParseUint(key, 10, 32)
+		if err != nil || oid == 0 || src.Name == "" {
+			continue
+		}
+		td := &datatype.TypeDef{
+			OID: src.OID, Name: src.Name, Nsp: src.Nsp, Len: src.Len, ByVal: src.ByVal,
+			Type: src.Type, Category: src.Category, Elem: src.Elem, Array: src.Array,
+			Input: src.Input, Base: src.Base, Align: src.Align, TypRelid: src.TypRelid,
+			NotNull: src.NotNull, TypDefault: src.TypDefault, TypDefaultBin: src.TypDefaultBin,
+		}
+		if td.OID == 0 {
+			td.OID = uint32(oid)
+		}
+		defs[td.OID] = td
+		if src.Schema != "" {
+			if src.Nsp != 0 {
+				nspNames[src.Nsp] = src.Schema
+			} else {
+				// 兼容只保存 schema 名的元数据：为 TypeSchemaName 提供一个稳定虚拟 OID。
+				nspNames[0x80000000|td.OID] = src.Schema
+				td.Nsp = 0x80000000 | td.OID
+			}
+		}
+	}
+	enums := map[uint32][]datatype.EnumMember{}
+	for key, members := range meta.Enums {
+		oid, err := strconv.ParseUint(key, 10, 32)
+		if err != nil || oid == 0 {
+			continue
+		}
+		for _, m := range members {
+			enums[uint32(oid)] = append(enums[uint32(oid)], datatype.EnumMember{
+				MemberOID: m.MemberOID, Label: m.Label, SortOrder: m.SortOrder,
+			})
+		}
+		sort.SliceStable(enums[uint32(oid)], func(i, j int) bool {
+			return enums[uint32(oid)][i].SortOrder < enums[uint32(oid)][j].SortOrder
+		})
+	}
+	attrs := map[uint32][]*datatype.AttrRow{}
+	for key, rows := range meta.CompositeAttrs {
+		relID, err := strconv.ParseUint(key, 10, 32)
+		if err != nil || relID == 0 {
+			continue
+		}
+		parsed := make([]*datatype.AttrRow, 0, len(rows))
+		for _, a := range rows {
+			parsed = append(parsed, &datatype.AttrRow{
+				AttRelID: a.AttRelID, AttName: a.AttName, AttTypID: a.AttTypID,
+				AttLen: a.AttLen, AttNum: a.AttNum, AttTypMod: a.AttTypMod,
+				AttByVal: a.AttByVal, AttAlign: a.AttAlign, AttStorage: a.AttStorage,
+				AttNotNull: a.AttNotNull, AttIsDropped: a.AttIsDropped,
+				AttGenerated: a.AttGenerated, AttIdentity: a.AttIdentity,
+				AttCollation: a.AttCollation, TXmin: a.TXmin,
+			})
+		}
+		attrs[uint32(relID)] = dedupeCompositeAttrs(parsed)
+	}
+	procs := map[uint32]string{}
+	for key, name := range meta.ProcNames {
+		oid, err := strconv.ParseUint(key, 10, 32)
+		if err == nil && oid != 0 && name != "" {
+			procs[uint32(oid)] = name
+		}
+	}
+	roles := map[uint32]string{}
+	for key, name := range meta.RoleMap {
+		oid, err := strconv.ParseUint(key, 10, 32)
+		if err == nil && oid != 0 && name != "" {
+			roles[uint32(oid)] = name
+		}
+	}
+	// catalog-json 是独立输入，必须清除上一个目录/文件可能遗留的全局类型状态。
+	regNsps := metaU32StringMap(meta.RegNamespaces)
+	if regNsps == nil {
+		regNsps = make(map[uint32]string, len(nspNames))
+	}
+	for oid, name := range nspNames {
+		if _, ok := regNsps[oid]; !ok {
+			regNsps[oid] = name
+		}
+	}
+	rangeDefs := map[uint32]datatype.RangeDef{}
+	for key, src := range meta.RangeDefs {
+		oid, err := strconv.ParseUint(key, 10, 32)
+		if err != nil || oid == 0 || src.Subtype == 0 {
+			continue
+		}
+		rangeDefs[uint32(oid)] = datatype.RangeDef{
+			Subtype: src.Subtype, MultitypID: src.MultitypID, Collation: src.Collation,
+			Subopc: src.Subopc, Canonical: src.Canonical, Subdiff: src.Subdiff,
+		}
+	}
+	datatype.RebuildDynamicDecoders(&datatype.DynamicScan{
+		IsKB:               meta.IsKB,
+		KbOracleMode:       meta.IsKB && meta.KbOracleMode,
+		KbMysqlMode:        meta.IsKB && meta.KbMysqlMode,
+		RegClassNames:      metaU32StringMap(meta.RegClassNames),
+		RegClassNamespaces: metaU32U32Map(meta.RegClassNsps),
+		RegNamespaceNames:  regNsps,
+		RegProc:            metaRegProcInfos(meta.RegProc),
+		RegOper:            metaRegOperInfos(meta.RegOper),
+		RegConfig:          metaRegNamed(meta.RegConfig),
+		RegDict:            metaRegNamed(meta.RegDict),
+		RegRole:            roles,
+		RegColl:            metaRegNamed(meta.RegColl),
+		RegOperNONEArgs:    !meta.IsKB && meta.PgVersion >= 16,
+		TypeDefs:           defs,
+		CompositeAttrs:     attrs,
+		ProcNames:          procs,
+		RangeDefs:          rangeDefs,
+	})
+	datatype.SetRoleMap(roles)
+	datatype.SetEnumMap(enums)
+	typeNspNames = nspNames
+
+	catalogJSONMeta.Lock()
+	catalogJSONMeta.domainChecks = map[string][]MetaDomainCheckJSON{}
+	catalogJSONMeta.domainChecksOK = meta.DomainChecks != nil
+	for oid, checks := range meta.DomainChecks {
+		catalogJSONMeta.domainChecks[oid] = append([]MetaDomainCheckJSON(nil), checks...)
+	}
+	catalogJSONMeta.Unlock()
+}
+
+// v1.4.3（三审 M1）：meta.json 的 OID 键为十进制字符串，统一解析为运行时映射。
+func metaU32StringMap(src map[string]string) map[uint32]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[uint32]string, len(src))
+	for key, name := range src {
+		oid, err := strconv.ParseUint(key, 10, 32)
+		if err != nil || oid == 0 || name == "" {
+			continue
+		}
+		out[uint32(oid)] = name
+	}
+	return out
+}
+
+func metaU32U32Map(src map[string]string) map[uint32]uint32 {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[uint32]uint32, len(src))
+	for key, val := range src {
+		oid, err := strconv.ParseUint(key, 10, 32)
+		if err != nil || oid == 0 {
+			continue
+		}
+		nsp, err := strconv.ParseUint(val, 10, 32)
+		if err != nil || nsp == 0 {
+			continue
+		}
+		out[uint32(oid)] = uint32(nsp)
+	}
+	return out
+}
+
+func metaRegProcInfos(src map[string]MetaRegProcJSON) map[uint32]datatype.RegProcInfo {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[uint32]datatype.RegProcInfo, len(src))
+	for key, v := range src {
+		oid, err := strconv.ParseUint(key, 10, 32)
+		if err != nil || oid == 0 || v.Name == "" {
+			continue
+		}
+		out[uint32(oid)] = datatype.RegProcInfo{Name: v.Name, Nsp: v.Nsp, Args: v.Args, NameDup: v.NameDup}
+	}
+	return out
+}
+
+func metaRegOperInfos(src map[string]MetaRegOperJSON) map[uint32]datatype.RegOperInfo {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[uint32]datatype.RegOperInfo, len(src))
+	for key, v := range src {
+		oid, err := strconv.ParseUint(key, 10, 32)
+		if err != nil || oid == 0 || v.Name == "" {
+			continue
+		}
+		kind := byte(0)
+		if v.Kind != "" {
+			kind = v.Kind[0]
+		}
+		out[uint32(oid)] = datatype.RegOperInfo{Name: v.Name, Nsp: v.Nsp, Kind: kind, Left: v.Left, Right: v.Right}
+	}
+	return out
+}
+
+func metaRegNamed(src map[string]MetaRegNamedJSON) map[uint32]datatype.RegNamed {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[uint32]datatype.RegNamed, len(src))
+	for key, v := range src {
+		oid, err := strconv.ParseUint(key, 10, 32)
+		if err != nil || oid == 0 || v.Name == "" {
+			continue
+		}
+		out[uint32(oid)] = datatype.RegNamed{Name: v.Name, Nsp: v.Nsp}
+	}
+	return out
+}
+
+func metaRegNamedJSONMap(src map[uint32]datatype.RegNamed) map[string]MetaRegNamedJSON {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]MetaRegNamedJSON, len(src))
+	for oid, info := range src {
+		if oid != 0 && info.Name != "" {
+			out[strconv.FormatUint(uint64(oid), 10)] = MetaRegNamedJSON{Name: info.Name, Nsp: info.Nsp}
+		}
+	}
+	return out
 }
 
 func LoadMetaJSON(path string) (string, map[string]*engine.TableMeta, error) {
@@ -1965,23 +2531,31 @@ func LoadMetaJSON(path string) (string, map[string]*engine.TableMeta, error) {
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return "", nil, err
 	}
+	installMetaTypeMetadata(&meta)
 	tables := map[string]*engine.TableMeta{}
 	for _, t := range meta.Tables {
+		clearTableIdentityOptions(t.Schema, t.Table)
 		cols := make([]engine.ColumnDef, 0, len(t.Columns))
 		for _, c := range t.Columns {
 			cols = append(cols, engine.ColumnDef{
-				Name:         c.Name,
-				TypeOID:      uint32(c.TypeOID),
-				AttLen:       c.Len,
-				AttNum:       c.AttNum,
-				TypMod:       c.TypMod,
-				NotNull:      c.NotNull,
-				Dropped:      c.Dropped,
-				AttAlign:     c.AttAlign,
-				AttByVal:     c.AttByVal,
-				AttStorage:   c.AttStorage,
-				AttGenerated: c.AttGenerated,
+				Name:          c.Name,
+				TypeOID:       uint32(c.TypeOID),
+				AttLen:        c.Len,
+				AttNum:        c.AttNum,
+				TypMod:        c.TypMod,
+				NotNull:       c.NotNull,
+				Dropped:       c.Dropped,
+				AttAlign:      c.AttAlign,
+				AttByVal:      c.AttByVal,
+				AttStorage:    c.AttStorage,
+				AttGenerated:  c.AttGenerated,
+				Identity:      c.Identity,
+				CollationName: c.CollationName,
+				Missing:       c.Missing,
 			})
+			if c.Identity != "" && c.IdentityOptions != "" {
+				registerIdentityOptions(t.Schema, t.Table, c.AttNum, c.IdentityOptions)
+			}
 		}
 		pkNames := []string(nil)
 		switch pk := t.PrimaryKey.(type) {
@@ -1995,64 +2569,305 @@ func LoadMetaJSON(path string) (string, map[string]*engine.TableMeta, error) {
 			}
 		}
 		tm := &engine.TableMeta{
-			Schema:       t.Schema,
-			RelName:      t.Table,
+			Schema: t.Schema, RelName: t.Table,
+			PgVersion: meta.PgVersion,
+			IsKB:      meta.IsKB,
+			// v1.4.1（N4 回归）：回填持久化的 OID，catalog-json 往返后 buildOIDIndex
+			// 才能按 ChildOIDs 反查到子表，分区父表得以展开。
+			OID:          t.OID,
 			RelFileNode:  t.RelFileNode,
 			ToastRelID:   t.ToastRelID,
 			ToastRelFile: t.ToastRelFile,
 			Columns:      cols,
 			PrimaryKey:   pkNames,
+			// v1.4.0（六审 N4）：表级语义回填（分区/持久性/TOAST/子表），往返后
+			// 分区父表保持 PARTITION BY、子表保持 PARTITION OF。
+			RelKind:        t.RelKind,
+			Persistence:    t.Persistence,
+			TableSpace:     t.TableSpace,
+			HasToast:       t.HasToast,
+			PartBound:      t.PartBound,
+			PartBoundFail:  t.PartBoundFail,
+			PartParent:     t.PartParent,
+			PartParentQual: t.PartParentQual,
+			PartExprs:      t.PartExprs,
+			ChildOIDs:      t.ChildOIDs,
+			// v1.4.3（四审 P2）：回填持久化的 pg_class 统计快照，catalog-json
+			// 单文件模式的行数/页数完整性自检不再退化为 nostats。
+			RelPages:  t.RelPages,
+			RelTuples: t.RelTuples,
+			RelNatts:  t.RelNatts,
+		}
+		registerPrimaryKey(t.Schema, t.Table, t.PrimaryKeyMeta)
+		markCatalogJSONTable(tm)
+		if t.PartStrat != "" {
+			tm.PartStrat = t.PartStrat[0]
+		}
+		tm.PartKeyCols = t.PartKeyCols
+		// v1.3.0（五审项2）：回填持久化的类型名映射（JSON 字符串键 → uint32），
+		// 单文件模式（--catalog-json）下 DDL/类型显示名不再落 "oid:N" 占位。
+		if len(meta.TypeNames) > 0 {
+			tn := make(map[uint32]string, len(meta.TypeNames))
+			for k, v := range meta.TypeNames {
+				oid, err := strconv.ParseUint(k, 10, 32)
+				if err != nil || v == "" {
+					continue // 非法键/空名直接丢弃，不影响其余条目
+				}
+				tn[uint32(oid)] = v
+			}
+			tm.TypeNames = tn
 		}
 		full := tm.FullName()
 		tables[full] = tm
-		if tm.RelFileNode != 0 {
-			key := strconv.FormatUint(uint64(tm.RelFileNode), 10)
-			if _, ok := tables[key]; !ok {
-				tables[key] = tm
-			}
-		}
 	}
 	return meta.Database, tables, nil
 }
 
-func ExportMetaJSON(dbDir string, pageSize int, out string) error {
+func BuildMetaJSON(dbDir string, pageSize int) ([]byte, error) {
 	dbName, tables := AutoDiscoverAllTables(dbDir, pageSize)
-	meta := MetaJSON{Database: dbName, PgVersion: DetectPgVersion(dbDir), Tables: []MetaTableJSON{}}
+	version := DetectPgVersion(dbDir)
+	if version == 0 {
+		version = 16
+	}
+	isKB := IsKingbaseDatadir(dbDir)
+	meta := MetaJSON{Database: dbName, PgVersion: version, IsKB: isKB, Tables: []MetaTableJSON{},
+		TypeDefs: map[string]MetaTypeDefJSON{}, Enums: map[string][]MetaEnumMemberJSON{},
+		CompositeAttrs: map[string][]MetaCompositeAttrJSON{}, DomainChecks: map[string][]MetaDomainCheckJSON{},
+		ProcNames: map[string]string{}}
+	scan := ScanDynamic(dbDir, version, isKB)
+	meta.KbOracleMode = isKB && scan.KbOracleMode
+	meta.KbMysqlMode = isKB && scan.KbMysqlMode
+	for oid, name := range scan.ProcNames {
+		meta.ProcNames[strconv.FormatUint(uint64(oid), 10)] = name
+	}
+	if len(scan.RegRole) > 0 {
+		meta.RoleMap = make(map[string]string, len(scan.RegRole))
+		for oid, name := range scan.RegRole {
+			if oid != 0 && name != "" {
+				meta.RoleMap[strconv.FormatUint(uint64(oid), 10)] = name
+			}
+		}
+	}
+	// v1.4.3（三审 M1）：reg* 反查表随 meta.json 持久化。
+	if len(scan.RegClassNames) > 0 {
+		meta.RegClassNames = make(map[string]string, len(scan.RegClassNames))
+		for oid, name := range scan.RegClassNames {
+			if oid != 0 && name != "" {
+				meta.RegClassNames[strconv.FormatUint(uint64(oid), 10)] = name
+			}
+		}
+	}
+	if len(scan.RegClassNamespaces) > 0 {
+		meta.RegClassNsps = make(map[string]string, len(scan.RegClassNamespaces))
+		for oid, nsp := range scan.RegClassNamespaces {
+			if oid != 0 && nsp != 0 {
+				meta.RegClassNsps[strconv.FormatUint(uint64(oid), 10)] = strconv.FormatUint(uint64(nsp), 10)
+			}
+		}
+	}
+	if len(scan.RegNamespaceNames) > 0 {
+		meta.RegNamespaces = make(map[string]string, len(scan.RegNamespaceNames))
+		for oid, name := range scan.RegNamespaceNames {
+			if oid != 0 && name != "" {
+				meta.RegNamespaces[strconv.FormatUint(uint64(oid), 10)] = name
+			}
+		}
+	}
+	if len(scan.RegProc) > 0 {
+		meta.RegProc = make(map[string]MetaRegProcJSON, len(scan.RegProc))
+		for oid, info := range scan.RegProc {
+			if oid != 0 && info.Name != "" {
+				meta.RegProc[strconv.FormatUint(uint64(oid), 10)] = MetaRegProcJSON{
+					Name: info.Name, Nsp: info.Nsp, Args: info.Args, NameDup: info.NameDup,
+				}
+			}
+		}
+	}
+	if len(scan.RegOper) > 0 {
+		meta.RegOper = make(map[string]MetaRegOperJSON, len(scan.RegOper))
+		for oid, info := range scan.RegOper {
+			if oid != 0 && info.Name != "" {
+				kind := ""
+				if info.Kind != 0 {
+					kind = string(info.Kind)
+				}
+				meta.RegOper[strconv.FormatUint(uint64(oid), 10)] = MetaRegOperJSON{
+					Name: info.Name, Nsp: info.Nsp, Kind: kind, Left: info.Left, Right: info.Right,
+				}
+			}
+		}
+	}
+	meta.RegConfig = metaRegNamedJSONMap(scan.RegConfig)
+	meta.RegDict = metaRegNamedJSONMap(scan.RegDict)
+	meta.RegColl = metaRegNamedJSONMap(scan.RegColl)
+	for oid, td := range scan.TypeDefs {
+		if td == nil || td.Name == "" {
+			continue
+		}
+		key := strconv.FormatUint(uint64(oid), 10)
+		meta.TypeDefs[key] = MetaTypeDefJSON{
+			OID: td.OID, Name: td.Name, Schema: typeNspNames[td.Nsp], Nsp: td.Nsp,
+			Len: td.Len, ByVal: td.ByVal, Type: td.Type, Category: td.Category,
+			Elem: td.Elem, Array: td.Array, Input: td.Input, Base: td.Base,
+			Align: td.Align, TypRelid: td.TypRelid, NotNull: td.NotNull,
+			TypDefault: td.TypDefault, TypDefaultBin: td.TypDefaultBin,
+		}
+	}
+	for oid, members := range datatype.EnumMapSnapshot() {
+		key := strconv.FormatUint(uint64(oid), 10)
+		for _, m := range members {
+			meta.Enums[key] = append(meta.Enums[key], MetaEnumMemberJSON{MemberOID: m.MemberOID, Label: m.Label, SortOrder: m.SortOrder})
+		}
+	}
+	if len(scan.RangeDefs) > 0 {
+		meta.RangeDefs = make(map[string]MetaRangeJSON, len(scan.RangeDefs))
+		for oid, rd := range scan.RangeDefs {
+			if oid == 0 || rd.Subtype == 0 {
+				continue
+			}
+			meta.RangeDefs[strconv.FormatUint(uint64(oid), 10)] = MetaRangeJSON{
+				Subtype: rd.Subtype, MultitypID: rd.MultitypID, Collation: rd.Collation,
+				Subopc: rd.Subopc, Canonical: rd.Canonical, Subdiff: rd.Subdiff,
+			}
+		}
+	}
+	for _, td := range scan.TypeDefs {
+		if td == nil || td.Type != 'c' || td.TypRelid == 0 {
+			continue
+		}
+		rows := dedupeCompositeAttrs(scan.CompositeAttrs[td.TypRelid])
+		key := strconv.FormatUint(uint64(td.TypRelid), 10)
+		for _, a := range rows {
+			meta.CompositeAttrs[key] = append(meta.CompositeAttrs[key], MetaCompositeAttrJSON{
+				AttRelID: a.AttRelID, AttName: a.AttName, AttTypID: a.AttTypID,
+				AttLen: a.AttLen, AttNum: a.AttNum, AttTypMod: a.AttTypMod,
+				AttByVal: a.AttByVal, AttAlign: a.AttAlign, AttStorage: a.AttStorage,
+				AttNotNull: a.AttNotNull, AttIsDropped: a.AttIsDropped,
+				AttGenerated: a.AttGenerated, AttIdentity: a.AttIdentity,
+				AttCollation: a.AttCollation, TXmin: a.TXmin,
+			})
+		}
+	}
+	domainChecks := buildMetaDomainChecks(dbDir, version, isKB)
+	if domainChecks == nil {
+		// nil=目录不可读；不能序列化成空 map 把“未知”伪装成“没有域 CHECK”。
+		meta.DomainChecks = nil
+	} else {
+		for key, checks := range domainChecks {
+			for _, c := range checks {
+				meta.DomainChecks[key] = append(meta.DomainChecks[key], MetaDomainCheckJSON{Name: c.Name, Expr: c.Expr})
+			}
+		}
+	}
 	for _, tm := range tables {
 		tj := MetaTableJSON{
-			Schema:       tm.Schema,
-			Table:        tm.RelName,
-			RelFileNode:  tm.RelFileNode,
-			ToastRelID:   tm.ToastRelID,
-			ToastRelFile: tm.ToastRelFile,
-			PrimaryKey:   tm.PrimaryKey,
+			Schema:         tm.Schema,
+			Table:          tm.RelName,
+			OID:            tm.OID, // v1.4.1（N4 回归）：持久化 OID 供往返后分区展开
+			RelFileNode:    tm.RelFileNode,
+			ToastRelID:     tm.ToastRelID,
+			ToastRelFile:   tm.ToastRelFile,
+			PrimaryKey:     tm.PrimaryKey,
+			PrimaryKeyMeta: PrimaryKeyFor(tm),
+			RelKind:        tm.RelKind,
+			Persistence:    tm.Persistence,
+			TableSpace:     tm.TableSpace,
+			HasToast:       tm.HasToast,
+			PartBound:      tm.PartBound,
+			PartBoundFail:  tm.PartBoundFail,
+			PartParent:     tm.PartParent,
+			PartParentQual: tm.PartParentQual,
+			PartExprs:      tm.PartExprs,
+			ChildOIDs:      tm.ChildOIDs,
+			RelPages:       tm.RelPages,
+			RelTuples:      tm.RelTuples,
+			RelNatts:       tm.RelNatts,
 		}
+		if tm.PartStrat != 0 {
+			tj.PartStrat = string(tm.PartStrat)
+		}
+		tj.PartKeyCols = tm.PartKeyCols
 		for _, c := range tm.Columns {
 			tj.Columns = append(tj.Columns, MetaColumnJSON{
-				Name:         c.Name,
-				TypeOID:      int(c.TypeOID),
-				Len:          c.AttLen,
-				AttNum:       c.AttNum,
-				TypMod:       c.TypMod,
-				NotNull:      c.NotNull,
-				Dropped:      c.Dropped,
-				AttAlign:     c.AttAlign,
-				AttByVal:     c.AttByVal,
-				AttStorage:   c.AttStorage,
-				AttGenerated: c.AttGenerated,
+				Name:            c.Name,
+				TypeOID:         int(c.TypeOID),
+				Len:             c.AttLen,
+				AttNum:          c.AttNum,
+				TypMod:          c.TypMod,
+				NotNull:         c.NotNull,
+				Dropped:         c.Dropped,
+				AttAlign:        c.AttAlign,
+				AttByVal:        c.AttByVal,
+				AttStorage:      c.AttStorage,
+				AttGenerated:    c.AttGenerated,
+				Identity:        c.Identity,
+				IdentityOptions: catalogColumnIdentityOptions(tm, c),
+				// v1.4.0（六审 N4/N8）：导出时即解析为限定名（`"ns"."name"`），往返后
+				// 不再依赖 DbDir 目录查询（单文件模式恒空）。
+				CollationName: collationQualifiedName(dbDir, c.Collation, version),
+				Missing:       c.Missing,
 			})
 		}
 		meta.Tables = append(meta.Tables, tj)
+		// v1.3.0（五审项2）：类型名映射随 meta.json 落盘（取自任一 tm.TypeNames，
+		// AutoDiscoverAllTables 对每张表填的是同一份 pg_type 全量映射）。
+		if meta.TypeNames == nil && len(tm.TypeNames) > 0 {
+			tn := make(map[string]string, len(tm.TypeNames))
+			for oid, name := range tm.TypeNames {
+				tn[strconv.FormatUint(uint64(oid), 10)] = name
+			}
+			meta.TypeNames = tn
+		}
 	}
 	data, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if out != "" {
-		return os.WriteFile(out, data, 0644)
+	return data, nil
+}
+
+func catalogColumnIdentityOptions(tm *engine.TableMeta, c engine.ColumnDef) string {
+	if c.Identity == "" {
+		return ""
 	}
-	fmt.Println(string(data))
-	return nil
+	return IdentityOptionsFor(tm, c.AttNum)
+}
+
+// buildMetaDomainChecks 与 ddl.BuildDomainChecks 使用同一目录判据，但返回 catalog
+// 自己的 JSON 模型，避免 catalog→ddl→catalog 的包依赖环。nil 表示目录不可读。
+func buildMetaDomainChecks(dbDir string, version int, isKB bool) map[string][]MetaDomainCheckJSON {
+	path := engine.DetectSysFile(dbDir, 2606, map[string]bool{"pg_constraint": true, "sys_constraint": true}, 0)
+	if path == "" {
+		return nil
+	}
+	cols := engine.NamedTableLayout(dbDir, 2606, version, isKB)
+	if len(cols) == 0 {
+		return nil
+	}
+	opMap := BuildOperatorMap(dbDir, version, isKB)
+	procMap := BuildProcNameMap(dbDir, version, isKB)
+	out := map[string][]MetaDomainCheckJSON{}
+	for tup := range engine.IterSysTuples(path, version, isKB) {
+		if !tup.IsLive() {
+			continue
+		}
+		f, _ := engine.ParseNamedTuple(tup, cols, false, false)
+		typ := engine.FByte(f, "contype")
+		if typ != 'd' && !(typ == 'c' && engine.FU32(f, "conrelid") == 0) {
+			continue
+		}
+		oid := engine.FU32(f, "contypid")
+		if oid == 0 {
+			continue
+		}
+		dc := MetaDomainCheckJSON{Name: engine.FCstr(f, "conname")}
+		if b, ok := f["conbin"]; ok && len(b) > 0 {
+			dc.Expr = nt.DeparseNodeTree(string(datatype.VarlenaPayloadBytes(b)), opMap, procMap, nil)
+		}
+		key := strconv.FormatUint(uint64(oid), 10)
+		out[key] = append(out[key], dc)
+	}
+	return out
 }
 
 // 查找表（按名称或 relfilenode）
@@ -2065,10 +2880,8 @@ func FindTableInMeta(tables map[string]*engine.TableMeta, name string) *engine.T
 		return tm
 	}
 	if strings.Contains(name, ".") {
-		// 大小写/引号差异：再尝试一次精确键（map 键为 schema.table 原文）
-		if tm, ok := tables[name]; ok {
-			return tm
-		}
+		// v1.4.1：上方精确查找已未命中，此处用同一表达式再查恒为 false（死分支），
+		// 直接返回 nil。
 		return nil
 	}
 	var pick *engine.TableMeta
@@ -2116,6 +2929,46 @@ type seqNameInfo struct {
 	Name   string
 }
 
+func indexKeyPart(attnum int, expr string, pos int, columns map[int]string, classes map[uint32]OpclassInfo, classOIDs []uint32, options []uint16) (string, bool) {
+	part := ""
+	if attnum <= 0 {
+		if expr == "" {
+			return "", false
+		}
+		part = "(" + expr + ")"
+	} else {
+		name, ok := columns[attnum]
+		if !ok {
+			return "", false
+		}
+		part = engine.QuoteName(name)
+	}
+	if pos < len(classOIDs) {
+		oc, found := classes[classOIDs[pos]]
+		if found && !oc.Default && oc.Name != "" {
+			if oc.Schema != "" && oc.Schema != "pg_catalog" {
+				part += " " + engine.QuoteName(oc.Schema) + "." + engine.QuoteName(oc.Name)
+			} else {
+				part += " " + engine.QuoteName(oc.Name)
+			}
+		}
+	}
+	if pos < len(options) {
+		opt := options[pos]
+		if opt&0x0001 != 0 {
+			part += " DESC"
+		} else {
+			part += " ASC"
+		}
+		if opt&0x0002 != 0 {
+			part += " NULLS FIRST"
+		} else {
+			part += " NULLS LAST"
+		}
+	}
+	return part, true
+}
+
 // BuildDdlStatements：为目标表生成扩展 DDL 语句列表（不含基础 CREATE TABLE）。
 // 返回三组：ddlStmts（索引/序列定义/默认值/注释）、seqSyncStmts（setval 序列同步，需在数据导入后执行）
 // 与 warn（非空表示 DDL 扩展不完整的提示，v1.0.44 P2-4：不再静默吞掉目录缺失）。
@@ -2129,7 +2982,7 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 		}
 	}
 	if dbDir == "" {
-		return stmts, seqSync, warn
+		return stmts, seqSync, "系统目录缺失/不可读: catalog-json 单文件模式没有数据目录，索引/序列/默认值/约束/注释等扩展 DDL 无法读取；请同时提供 --datadir/--db-oid 或原始表文件"
 	}
 	// 1. 序列映射：pg_class relkind='S'
 	seqByOID := map[uint32]seqNameInfo{}
@@ -2144,26 +2997,30 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 			}
 		}
 	}
-	if p := engine.DetectSysFile(dbDir, PG_CLASS_RELFILE, map[string]bool{"pg_class": true, "sys_class": true, "pg_type": true, "sys_type": true}, 0); p != "" {
-		for tup := range engine.IterSysTuples(p, version, isKB) {
-			row := ClassFields(tup, version)
-			if row == nil {
-				continue
-			}
-			schema := nsMap[row.RelNamespace]
-			if schema == "" {
-				schema = "public"
-			}
-			if row.RelKind == "S" {
-				seqByOID[row.OID] = seqNameInfo{schema, row.RelName}
-				continue
-			}
-			if row.RelFileNode == tm.RelFileNode {
-				targetOID = row.OID
-			}
+	classPath := engine.DetectSysFile(dbDir, PG_CLASS_RELFILE, map[string]bool{"pg_class": true, "sys_class": true}, 0)
+	if classPath == "" {
+		collectWarn("pg_class/sys_class")
+		return stmts, seqSync, warn
+	}
+	for tup := range engine.IterSysTuples(classPath, version, isKB) {
+		row := ClassFields(tup, version)
+		if row == nil {
+			continue
+		}
+		schema := nsMap[row.RelNamespace]
+		if schema == "" {
+			return stmts, seqSync, fmt.Sprintf("pg_namespace 缺失或不可读：关系 OID %d 的 namespace OID %d 无法解析，已省略扩展 DDL 以避免误归入 public", row.OID, row.RelNamespace)
+		}
+		if row.RelKind == "S" {
+			seqByOID[row.OID] = seqNameInfo{schema, row.RelName}
+			continue
+		}
+		if row.RelFileNode == tm.RelFileNode {
+			targetOID = row.OID
 		}
 	}
 	if targetOID == 0 {
+		collectWarn("pg_class/sys_class（目标表 OID 无法匹配）")
 		return stmts, seqSync, warn
 	}
 	// 2. 访问方法：pg_am（共享目录 global/2601）+ 固定 OID 兜底
@@ -2200,17 +3057,29 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 		// 约束背后的索引必须按约束还原，不能再输出 CREATE INDEX
 		indid uint32
 		// indclass：每个键列的 operator class OID（EXCLUDE 需要非默认 opclass 才能重建）
-		indclass []uint32
-		nullsND  bool
+		indclass  []uint32
+		indoption []uint16
+		nullsND   bool
+		inherited bool
 	}
 	idxList := []idxRow{}
+	inheritedIndexes := map[uint32]bool{}
+	if tm.PartParent != 0 && tm.PartBound != "" {
+		if p := engine.DetectSysFile(dbDir, PG_INHERITS_RELFILE, map[string]bool{"pg_inherits": true, "sys_inherits": true}, 0); p != "" {
+			for tup := range engine.IterSysTuples(p, version, isKB) {
+				if tup.THoff+8 > len(tup.Raw) || !tup.IsLive() {
+					continue
+				}
+				inheritedIndexes[datatype.U32(tup.Raw, tup.THoff)] = true
+			}
+		}
+	}
 	var idxColsLazy []engine.NamedCol // pg_index 动态列布局（首个非主键索引时懒加载）
 	idxColsDone := false              // 布局已尝试加载（含加载失败），避免每条元组重扫 pg_attribute
 	idxPath := engine.DetectSysFile(dbDir, PG_INDEX_RELFILE, map[string]bool{"pg_index": true, "sys_index": true}, 0)
 	if idxPath == "" {
 		collectWarn("pg_index/sys_index")
 	}
-	classPath := engine.DetectSysFile(dbDir, PG_CLASS_RELFILE, map[string]bool{"pg_class": true, "sys_class": true}, 0)
 	if idxPath != "" {
 		for tup := range engine.IterSysTuples(idxPath, version, isKB) {
 			raw := tup.Raw
@@ -2255,6 +3124,7 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 			exprRaw, predRaw := "", ""
 			nullsND := false
 			var indclass []uint32
+			var indoption []uint16
 			if len(idxColsLazy) > 0 {
 				if f, _ := engine.ParseNamedTuple(tup, idxColsLazy, false, false); len(f) > 0 {
 					if b, ok := f["indexprs"]; ok && len(b) > 0 {
@@ -2267,11 +3137,17 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 					if b, ok := f["indclass"]; ok {
 						indclass = parseOidVector(datatype.VarlenaPayloadBytes(b))
 					}
+					if b, ok := f["indoption"]; ok {
+						for _, opt := range attrNumVector(datatype.VarlenaPayloadBytes(b)) {
+							indoption = append(indoption, uint16(opt))
+						}
+					}
 				}
 			}
 			idxList = append(idxList, idxRow{name: name, uniq: ir.IndIsUnique, am: am,
 				keys: ir.keyAtts(), include: ir.includeAtts(), exprRaw: exprRaw, predRaw: predRaw,
-				indid: ir.IndIndexRelID, indclass: indclass, nullsND: nullsND})
+				indid: ir.IndIndexRelID, indclass: indclass, indoption: indoption,
+				nullsND: nullsND, inherited: inheritedIndexes[ir.IndIndexRelID]})
 		}
 	}
 	// 4. 列名映射
@@ -2323,12 +3199,18 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 			case datatype.VARLENA_4B, datatype.VARLENA_4BC:
 				txt = charset.DecodeBytes(adbinRaw[4 : 4+total-4])
 			default:
+				// v1.4.4（八审 P1·Docker 实库）：adbin 外联 TOAST（大 DEFAULT，如
+				// >2KB 字符串/长 IN 列表）时旧实现静默 continue → DEFAULT 整条消失
+				// 且无告警。离线无法在此 detoast，按"宁可少输出不出错误 SQL"记
+				// colDefaultFail，DDL 端输出人工提示注释。
+				colDefaultFail[adnum] = true
 				continue
 			}
 			m := re.FindStringSubmatch(txt)
-			// 仅 nextval 形态（PG17 funcid=480 / PG12 内核 1579）走 colSeq 正则路径；
-			// 否则任何含 4 字节常量的 adbin 都会被误吞（如 DEFAULT (-1)）
-			if len(m) == 5 && (strings.Contains(txt, ":funcid 480 ") || strings.Contains(txt, ":funcid 1579 ")) {
+			// 仅**纯** nextval 默认值走 colSeq 正则路径（提取序列 oid → CREATE SEQUENCE
+			// 依赖排序）；否则任何含 4 字节常量的 adbin 都会被误吞（如 DEFAULT (-1)）。
+			// 判据见 nt.IsPureNextvalExpr（v1.4.4 八审 P1：剥强转包装后核心须为 nextval）。
+			if len(m) == 5 && nt.IsPureNextvalExpr(txt, procMapD) {
 				b0, _ := strconv.Atoi(m[1])
 				b1, _ := strconv.Atoi(m[2])
 				b2, _ := strconv.Atoi(m[3])
@@ -2421,40 +3303,85 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 	}
 	ueRows := []*ueRow{}
 	ueByInd := map[uint32]*ueRow{}
-	if p := engine.DetectSysFile(dbDir, 2606, map[string]bool{"pg_constraint": true, "sys_constraint": true}, 0); p != "" {
-		if cc := engine.NamedTableLayout(dbDir, 2606, version, isKB); len(cc) > 0 {
-			for tup := range engine.IterSysTuples(p, version, isKB) {
-				if !tup.IsLive() {
-					continue
+	// v1.4.0（六审 N3）：CHECK 约束（contype='c'）——旧版完全不输出，回灌后表级
+	// 校验静默消失。conbin 与 pg_attrdef.adbin 同为 nodeToString 文本，复用
+	// DeparseNodeTree 反解；反解失败降级为注释+告警+integrity skip（宁可少输出，
+	// 不出错误 SQL）。
+	type ckRow struct {
+		name      string
+		expr      string
+		validated bool
+		noInherit bool
+	}
+	ckRows := []ckRow{}
+	constraintPath := engine.DetectSysFile(dbDir, 2606, map[string]bool{"pg_constraint": true, "sys_constraint": true}, 0)
+	if constraintPath == "" {
+		collectWarn("pg_constraint/sys_constraint（UNIQUE/EXCLUDE/CHECK）")
+	} else if cc := engine.NamedTableLayout(dbDir, 2606, version, isKB); len(cc) > 0 {
+		for tup := range engine.IterSysTuples(constraintPath, version, isKB) {
+			if !tup.IsLive() {
+				continue
+			}
+			f, _ := engine.ParseNamedTuple(tup, cc, false, false)
+			if len(f) == 0 || engine.FU32(f, "conrelid") != targetOID {
+				continue
+			}
+			typ := engine.FByte(f, "contype")
+			if typ == 'f' {
+				if !strings.Contains(warn, "外键约束未导出") {
+					warn += "; 外键约束未导出（单表 DDL 不重建跨表引用，请使用完整迁移工具或人工补建）"
 				}
-				f, _ := engine.ParseNamedTuple(tup, cc, false, false)
-				if len(f) == 0 || engine.FU32(f, "conrelid") != targetOID {
-					continue
-				}
-				typ := engine.FByte(f, "contype")
-				if typ != 'u' && typ != 'x' {
-					continue
-				}
-				row := &ueRow{
-					name: engine.FCstr(f, "conname"), typ: typ,
-					indid:      engine.FU32(f, "conindid"),
-					deferrable: engine.FBool(f, "condeferrable"),
-					deferred:   engine.FBool(f, "condeferred"),
-				}
-				if b, ok := f["conkey"]; ok {
-					row.keys = attrNumVector(datatype.VarlenaPayloadBytes(b))
-				}
-				if typ == 'x' {
-					if b, ok := f["conexclop"]; ok {
-						row.ops = parseOidVector(datatype.VarlenaPayloadBytes(b))
+				continue
+			}
+			if typ != 'u' && typ != 'x' && typ != 'c' {
+				continue
+			}
+			// v1.4.0（六审 N1/N2）：分区子表在 PARTITION OF 挂靠时自动克隆父表的
+			// UNIQUE/EXCLUDE/CHECK（克隆行 conparentid 指向父约束、conislocal=false），
+			// 再输出同名 ALTER ADD CONSTRAINT 会报"constraint already exists"。
+			// 只保留本地行（conparentid=0）。老内核/金仓无该列时 FU32 返回 0，过滤自动失效。
+			if engine.FU32(f, "conparentid") != 0 {
+				continue
+			}
+			if typ == 'c' {
+				if b, ok := f["conbin"]; ok {
+					raw := datatype.VarlenaPayloadBytes(b)
+					varAt := func(attno int) string {
+						if nm, ok := colNameByNum[attno]; ok {
+							return engine.QuoteName(nm)
+						}
+						return ""
 					}
+					ckRows = append(ckRows, ckRow{
+						name:      engine.FCstr(f, "conname"),
+						expr:      nt.DeparseNodeTree(charset.DecodeBytes(raw), opMapD, procMapD, varAt),
+						validated: engine.FBool(f, "convalidated"),
+						noInherit: engine.FBool(f, "connoinherit"),
+					})
 				}
-				ueRows = append(ueRows, row)
-				if row.indid != 0 {
-					ueByInd[row.indid] = row
+				continue
+			}
+			row := &ueRow{
+				name: engine.FCstr(f, "conname"), typ: typ,
+				indid:      engine.FU32(f, "conindid"),
+				deferrable: engine.FBool(f, "condeferrable"),
+				deferred:   engine.FBool(f, "condeferred"),
+			}
+			if b, ok := f["conkey"]; ok {
+				row.keys = attrNumVector(datatype.VarlenaPayloadBytes(b))
+			}
+			if typ == 'x' {
+				if b, ok := f["conexclop"]; ok {
+					row.ops = parseOidVector(datatype.VarlenaPayloadBytes(b))
 				}
 			}
+			ueRows = append(ueRows, row)
+			if row.indid != 0 {
+				ueByInd[row.indid] = row
+			}
 		}
+	} else {
+		collectWarn("pg_constraint/sys_constraint 列布局（UNIQUE/EXCLUDE/CHECK）")
 	}
 	sort.Slice(ueRows, func(i, j int) bool { return ueRows[i].name < ueRows[j].name })
 	idxByInd := map[uint32]int{}
@@ -2463,139 +3390,167 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 			idxByInd[idxList[i].indid] = i
 		}
 	}
+	opcMap := OpclassMapCached(dbDir, version, isKB)
 	// 7. 组装语句
 	// 7.1 CREATE INDEX
-	// v1.0.52：分区子表的索引在 PARTITION OF 挂靠时自动继承父表分区索引，
-	// 单独 CREATE 会与自动创建的同名索引冲突 → 不输出（极少数直接建在子表上的
-	// 非继承索引也一并从简跳过，回灌后可按需补建）。
-	if tm.PartParent != 0 && tm.PartBound != "" {
-		stmts = append(stmts, "-- 分区子表索引由挂靠时自动继承父表索引，不单独输出")
-	} else {
-		for _, ix := range idxList {
-			// v1.0.63（B-7）：约束背后的索引改由 ALTER TABLE ADD CONSTRAINT 还原
-			if _, isCon := ueByInd[ix.indid]; isCon {
-				continue
+	// 分区挂靠只克隆 pg_inherits 中有继承关系的索引；子表本地索引仍须导出。
+	for _, ix := range idxList {
+		if ix.inherited {
+			stmts = append(stmts, "-- 索引 "+engine.QuoteName(ix.name)+" 由分区父表继承，不单独输出")
+			continue
+		}
+		// v1.0.63（B-7）：约束背后的索引改由 ALTER TABLE ADD CONSTRAINT 还原
+		if _, isCon := ueByInd[ix.indid]; isCon {
+			continue
+		}
+		// v1.0.51：键列按 indkey 顺序重组——普通列直接取列名，indkey 为 0 的位置
+		// 依次取 indexprs 反解出的表达式（VAR 的 varattno 是键位置，经此映射回真实列名）
+		var keyParts []string
+		exprOK := true
+		var exprs []string
+		zeroCount := 0
+		for _, n := range ix.keys {
+			if n <= 0 {
+				zeroCount++
 			}
-			// v1.0.51：键列按 indkey 顺序重组——普通列直接取列名，indkey 为 0 的位置
-			// 依次取 indexprs 反解出的表达式（VAR 的 varattno 是键位置，经此映射回真实列名）
-			var keyParts []string
-			exprOK := true
-			var exprs []string
-			zeroCount := 0
-			for _, n := range ix.keys {
-				if n <= 0 {
-					zeroCount++
-				}
-			}
-			if zeroCount > 0 {
-				if ix.exprRaw == "" {
-					exprOK = false
-				} else {
-					// indexprs 中 VAR 的 varattno 直接引用基表列号（varno=1，PG17 实测），
-					// 并非 indkey 位置 —— 经 colNameByNum 还原列名
-					varAt := func(attno int) string {
-						if nm, ok := colNameByNum[attno]; ok {
-							return engine.QuoteName(nm)
-						}
-						return ""
-					}
-					exprs = nt.DeparseNodeTreeList(ix.exprRaw, opMapD, procMapD, varAt)
-					if len(exprs) != zeroCount {
-						exprOK = false
-					}
-				}
-			}
-			if exprOK {
-				ei := 0
-				for _, n := range ix.keys {
-					if n <= 0 {
-						keyParts = append(keyParts, "("+exprs[ei]+")")
-						ei++
-						continue
-					}
-					if nm, ok := colNameByNum[n]; ok {
-						keyParts = append(keyParts, engine.QuoteName(nm))
-					} else {
-						exprOK = false
-						break
-					}
-				}
-			}
-			// 部分索引谓词（indkey 全普通列也可以有 WHERE）
-			where := ""
-			if exprOK && ix.predRaw != "" {
+		}
+		if zeroCount > 0 {
+			if ix.exprRaw == "" {
+				exprOK = false
+			} else {
+				// indexprs 中 VAR 的 varattno 直接引用基表列号（varno=1，PG17 实测），
+				// 并非 indkey 位置 —— 经 colNameByNum 还原列名
 				varAt := func(attno int) string {
 					if nm, ok := colNameByNum[attno]; ok {
 						return engine.QuoteName(nm)
 					}
 					return ""
 				}
-				if w := nt.DeparseNodeTree(ix.predRaw, opMapD, procMapD, varAt); w != "" {
-					where = " WHERE " + w
-				} else {
-					exprOK = false // 谓词还原失败：宁可不导也不能丢 WHERE
+				exprs = nt.DeparseNodeTreeList(ix.exprRaw, opMapD, procMapD, varAt)
+				if len(exprs) != zeroCount {
+					exprOK = false
 				}
 			}
-			if !exprOK || len(keyParts) == 0 {
-				// B11 修复：表达式索引/未知列索引不再静默跳过——
-				// 输出注释占位 + 告警，避免重建后索引定义与源库不一致而用户无感知
-				warn = "表达式索引 " + engine.QuoteName(ix.name) + " 暂不支持反编译，已跳过（DDL 不完整，建议手工补建；表达式请用 pg_get_indexdef 查看）"
-				stmts = append(stmts, fmt.Sprintf("-- 表达式索引 %s 未导出（表达式或谓词无法离线反解）；源库索引定义请用 pg_get_indexdef 查看", engine.QuoteName(ix.name)))
-				continue
+		}
+		if exprOK {
+			natts := len(ix.keys) + len(ix.include)
+			if len(ix.indclass) > 0 && len(ix.indclass) != natts {
+				exprOK = false
 			}
-			am := ix.am
-			useAM := amName[am]
-			if useAM == "" {
-				// v1.0.63：AM 未知时不再静默按 btree 输出（gist/自定义 AM 会建成错的索引）
-				if am != 0 {
-					collectWarn("pg_am（索引访问方法 OID " + strconv.FormatUint(uint64(am), 10) + " 无法解析）")
-					stmts = append(stmts, fmt.Sprintf("-- 索引 %s 的访问方法（pg_am OID %d）无法离线解析，已按 btree 输出，需人工核对",
-						engine.QuoteName(ix.name), am))
-				}
-				am = 403 // 兜底 btree
-				useAM = "btree"
+			if len(ix.indoption) > 0 && len(ix.indoption) != natts {
+				exprOK = false
 			}
-			uniq := ""
-			if ix.uniq {
-				uniq = "UNIQUE "
-			}
-			// v1.0.61（P2-4）：INCLUDE 列单独输出 —— 拼进键列表会把
-			// UNIQUE (a) INCLUDE (b) 变成 UNIQUE (a,b)，唯一性被收紧。
-			incl := ""
-			if len(ix.include) > 0 {
-				parts := make([]string, 0, len(ix.include))
-				for _, n := range ix.include {
-					if nm, ok := colNameByNum[n]; ok {
-						parts = append(parts, engine.QuoteName(nm))
+		}
+		if exprOK {
+			ei := 0
+			// v1.4.0（六审 N5）：非默认 opclass 必须写出（text_pattern_ops /
+			// varchar_pattern_ops / gist 自定义 opclass 等），省略会回退默认
+			// opclass，LIKE 走不到索引、排序语义与源库不一致。indclass 与
+			// indkey 按位置对齐（含表达式键位）。
+			opcMap := OpclassMapCached(dbDir, version, isKB)
+			for oi, n := range ix.keys {
+				expr := ""
+				if n <= 0 {
+					if ei >= len(exprs) {
+						exprOK = false
+						break
 					}
+					expr = exprs[ei]
+					ei++
 				}
-				if len(parts) == len(ix.include) {
-					incl = " INCLUDE (" + strings.Join(parts, ", ") + ")"
+				kp, ok := indexKeyPart(n, expr, oi, colNameByNum, opcMap, ix.indclass, ix.indoption)
+				if !ok {
+					exprOK = false
+					break
 				}
+				keyParts = append(keyParts, kp)
 			}
-			stmts = append(stmts, fmt.Sprintf("CREATE %sINDEX %s ON %s.%s USING %s (%s)%s%s;",
-				uniq, engine.QuoteName(ix.name), engine.QuoteName(tm.Schema), engine.QuoteName(tm.RelName), useAM, strings.Join(keyParts, ", "), incl, where))
 		}
-	} // v1.0.52 分区子表索引跳过分支闭合
-	// 7.1b v1.0.63（B-7）：UNIQUE / EXCLUDE 约束本体
-	for _, cr := range ueRows {
-		var keyParts []string
-		keysOK := len(cr.keys) > 0
-		for _, n := range cr.keys {
-			if nm, ok := colNameByNum[int(n)]; ok {
-				keyParts = append(keyParts, engine.QuoteName(nm))
+		// 部分索引谓词（indkey 全普通列也可以有 WHERE）
+		where := ""
+		if exprOK && ix.predRaw != "" {
+			varAt := func(attno int) string {
+				if nm, ok := colNameByNum[attno]; ok {
+					return engine.QuoteName(nm)
+				}
+				return ""
+			}
+			if w := nt.DeparseNodeTree(ix.predRaw, opMapD, procMapD, varAt); w != "" {
+				where = " WHERE " + w
 			} else {
-				keysOK = false
+				exprOK = false // 谓词还原失败：宁可不导也不能丢 WHERE
 			}
 		}
-		if !keysOK {
-			stmts = append(stmts, fmt.Sprintf("-- 约束 %s 的列无法解析（conkey 含已删除列），需人工补建", engine.QuoteName(cr.name)))
+		if !exprOK || len(keyParts) == 0 {
+			// B11 修复：表达式索引/未知列索引不再静默跳过——
+			// 输出注释占位 + 告警，避免重建后索引定义与源库不一致而用户无感知
+			warn = "表达式索引 " + engine.QuoteName(ix.name) + " 暂不支持反编译，已跳过（DDL 不完整，建议手工补建；表达式请用 pg_get_indexdef 查看）"
+			stmts = append(stmts, fmt.Sprintf("-- 表达式索引 %s 未导出（表达式或谓词无法离线反解）；源库索引定义请用 pg_get_indexdef 查看", engine.QuoteName(ix.name)))
 			continue
 		}
+		am := ix.am
+		useAM := amName[am]
+		if useAM == "" {
+			// v1.0.63：AM 未知时不再静默按 btree 输出（gist/自定义 AM 会建成错的索引）
+			if am != 0 {
+				collectWarn("pg_am（索引访问方法 OID " + strconv.FormatUint(uint64(am), 10) + " 无法解析）")
+				stmts = append(stmts, fmt.Sprintf("-- 索引 %s 的访问方法（pg_am OID %d）无法离线解析，已按 btree 输出，需人工核对",
+					engine.QuoteName(ix.name), am))
+			}
+			// v1.3.0（五审项5c）：删除死赋值 am = 403——此行之后 am 不再被读，
+			// USE 语义由 useAM="btree" 承载（CREATE 语句只引用 useAM），
+			// 保留只会误导读者以为后续还有 OID 判定。
+			useAM = "btree"
+		}
+		uniq := ""
+		if ix.uniq {
+			uniq = "UNIQUE "
+		}
+		// v1.0.61（P2-4）：INCLUDE 列单独输出 —— 拼进键列表会把
+		// UNIQUE (a) INCLUDE (b) 变成 UNIQUE (a,b)，唯一性被收紧。
+		incl := ""
+		if len(ix.include) > 0 {
+			parts := make([]string, 0, len(ix.include))
+			for _, n := range ix.include {
+				if nm, ok := colNameByNum[n]; ok {
+					parts = append(parts, engine.QuoteName(nm))
+				}
+			}
+			if len(parts) == len(ix.include) {
+				incl = " INCLUDE (" + strings.Join(parts, ", ") + ")"
+			} else {
+				stmts = append(stmts, fmt.Sprintf("-- 索引 %s 的 INCLUDE 列无法解析，已省略整个索引定义，需人工补建", engine.QuoteName(ix.name)))
+				collectWarn("pg_index.indinclude")
+				continue
+			}
+		}
+		nullsND := ""
+		if ix.uniq && ix.nullsND {
+			nullsND = " NULLS NOT DISTINCT"
+		}
+		stmts = append(stmts, fmt.Sprintf("CREATE %sINDEX %s ON %s.%s USING %s (%s)%s%s%s;",
+			uniq, engine.QuoteName(ix.name), engine.QuoteName(tm.Schema), engine.QuoteName(tm.RelName), useAM, strings.Join(keyParts, ", "), nullsND, incl, where))
+	}
+	// 7.1b v1.0.63（B-7）：UNIQUE / EXCLUDE 约束本体
+	for _, cr := range ueRows {
 		var idx idxRow
 		hasIdx := false
 		if i, ok := idxByInd[cr.indid]; ok {
 			idx, hasIdx = idxList[i], true
+		}
+		var keyParts []string
+		keysOK := len(cr.keys) > 0
+		for _, n := range cr.keys {
+			nm, ok := colNameByNum[int(n)]
+			if !ok {
+				keysOK = false
+				break
+			}
+			keyParts = append(keyParts, engine.QuoteName(nm))
+		}
+		if !keysOK {
+			stmts = append(stmts, fmt.Sprintf("-- 约束 %s 的列无法解析（conkey 含已删除列），需人工补建", engine.QuoteName(cr.name)))
+			continue
 		}
 		incl := ""
 		if hasIdx && len(idx.include) > 0 {
@@ -2610,6 +3565,10 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 			}
 			if okAll && len(parts) > 0 {
 				incl = " INCLUDE (" + strings.Join(parts, ", ") + ")"
+			} else {
+				stmts = append(stmts, fmt.Sprintf("-- 约束 %s 的 INCLUDE 列无法解析，已省略整个约束定义，需人工补建", engine.QuoteName(cr.name)))
+				collectWarn("pg_index.indinclude")
+				continue
 			}
 		}
 		deferClause := ""
@@ -2637,10 +3596,17 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 		}
 		elem := make([]string, 0, len(cr.keys))
 		opsOK := true
-		opcMap := OpclassMapCached(dbDir, version, isKB)
 		for i, n := range cr.keys {
 			nm, ok := colNameByNum[int(n)]
-			opName := opMapD[cr.ops[i]].Name
+			// v1.4.0（六审 N7）：WITH 操作符区分内建与自定义——pg_catalog 内建按
+			// pg_dump 惯例保持裸名（操作符不是普通标识符，"ns"."op" 是语法错误）；
+			// 非 pg_catalog 的自定义操作符必须 OPERATOR(ns.op) 包装，否则目标端
+			// search_path 不含其 schema 时解析失败或绑到同名错误操作符。
+			op := opMapD[cr.ops[i]]
+			opName := op.Name
+			if op.Schema != "" && op.Schema != "pg_catalog" {
+				opName = "OPERATOR(" + engine.QuoteName(op.Schema) + "." + engine.QuoteName(op.Name) + ")"
+			}
 			if !ok || opName == "" {
 				opsOK = false
 				break
@@ -2695,6 +3661,26 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 			engine.QuoteName(tm.Schema), engine.QuoteName(tm.RelName), engine.QuoteName(cr.name),
 			am, strings.Join(elem, ", "), incl, where, deferClause))
 	}
+	// 7.1c v1.4.0（六审 N3）：CHECK 约束。conbin 反解成功 → ADD CONSTRAINT ... CHECK；
+	// 失败 → 注释 + 专项告警（ddlgen 据此登记 integrity skip，verdict 判 fail）。
+	// 注意专项告警用追加而非 collectWarn（后者只保留第一条，会被前面的告警吞掉）。
+	for _, ck := range ckRows {
+		if ck.expr == "" {
+			stmts = append(stmts, "-- CHECK 约束 "+engine.QuoteName(ck.name)+" 的表达式无法离线反解，需人工补建（源库 pg_get_constraintdef 可查）")
+			warn += ";CHECK 约束 " + ck.name + " 表达式无法离线反解"
+			continue
+		}
+		notValid := ""
+		if ck.noInherit {
+			notValid += " NO INHERIT"
+		}
+		if !ck.validated {
+			notValid += " NOT VALID"
+		}
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s.%s ADD CONSTRAINT %s CHECK (%s)%s;",
+			engine.QuoteName(tm.Schema), engine.QuoteName(tm.RelName), engine.QuoteName(ck.name),
+			ck.expr, notValid))
+	}
 	// 7.2 序列：CREATE SEQUENCE + 默认值（DDL 内联 DEFAULT）+ setval 同步
 	// 列序号排序（稳定输出）
 	seqNums := make([]int, 0, len(colSeq))
@@ -2720,10 +3706,35 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 			seenSeq[seqKey] = true
 			if full != nil {
 				stmts = append(stmts, full.CreateSQL(engine.QuoteName))
+				// v1.4.0（六审 N6）：普通 OWNED BY 序列补属主关系——缺了它 DROP TABLE
+				// 不会连带删序列，dump/restore 语义与源库漂移。宿主非本表时无法在本表
+				// DDL 内定位列名，降级为注释提示。
+				if full.OwnedBy {
+					if full.OwnerRel == targetOID {
+						if on, ok2 := colNameByNum[full.OwnerAtt]; ok2 && on != "" {
+							stmts = append(stmts, fmt.Sprintf("ALTER SEQUENCE %s.%s OWNED BY %s.%s.%s;",
+								engine.QuoteName(si.Schema), engine.QuoteName(si.Name),
+								engine.QuoteName(tm.Schema), engine.QuoteName(tm.RelName), engine.QuoteName(on)))
+						} else {
+							stmts = append(stmts, "-- 序列 "+engine.QuoteName(si.Schema)+"."+engine.QuoteName(si.Name)+" 的 OWNED BY 列号无法解析，需人工补建")
+							// v1.4.0（七审①）：追加而非覆盖——warn 是 registerCheckSkip 的
+							// 判定串，`=` 会把 CHECK 专项告警清掉，integrity
+							// check_constraint_undecoded 漏登记、verdict 不降级。
+							warn += "OWNED BY 序列 " + seqKey + " 的宿主列无法解析;"
+						}
+					} else {
+						stmts = append(stmts, "-- 序列 "+engine.QuoteName(si.Schema)+"."+engine.QuoteName(si.Name)+" OWNED BY 非本表对象（OID "+strconv.FormatUint(uint64(full.OwnerRel), 10)+"），需人工补建")
+						warn += "OWNED BY 序列 " + seqKey + " 宿主为其他表;"
+					}
+				}
 			} else {
-				stmts = append(stmts, fmt.Sprintf("CREATE SEQUENCE IF NOT EXISTS %s.%s;",
-					engine.QuoteName(si.Schema), engine.QuoteName(si.Name)))
+				stmts = append(stmts, "-- 序列 "+engine.QuoteName(si.Schema)+"."+engine.QuoteName(si.Name)+" 的完整属性不可用，CREATE SEQUENCE 与 DEFAULT nextval 已省略")
+				warn += "序列 " + seqKey + " 完整属性不可用，CREATE SEQUENCE 与 DEFAULT nextval 已省略;"
 			}
+		}
+		if full == nil || !full.HasAttrs {
+			warn += "序列 " + seqKey + " 属性不可用，CREATE SEQUENCE 与 DEFAULT nextval 已省略;"
+			continue
 		}
 		// v1.0.61 修复（P1-8）：regclass 实参是单引号字面量，标识符里的 ' 必须先
 		// 按字面量规则翻倍（QuoteName 只处理双引号），否则表/序列名含 ' 直接破句。
@@ -2747,8 +3758,11 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 			// v1.0.64 修复（E-8）：当前值读取失败明示（表空间序列等），不再静默
 			seqSync = append(seqSync, full.WarnSQL(engine.QuoteName))
 		} else {
-			seqSync = append(seqSync, fmt.Sprintf("SELECT setval(%s, COALESCE((SELECT MAX(%s) FROM %s.%s), 1), true);",
-				seqReg, engine.QuoteName(nm), engine.QuoteName(tm.Schema), engine.QuoteName(tm.RelName)))
+			// v1.4.0（六审 N6）：空表回灌时 is_called 必须为 false——旧兜底
+			// setval(seq, COALESCE(MAX(col),1), true) 在空表上让首个 nextval=2（跳过 1）。
+			seqSync = append(seqSync, fmt.Sprintf("SELECT setval(%s, COALESCE((SELECT MAX(%s) FROM %s.%s), 1), EXISTS(SELECT 1 FROM %s.%s));",
+				seqReg, engine.QuoteName(nm), engine.QuoteName(tm.Schema), engine.QuoteName(tm.RelName),
+				engine.QuoteName(tm.Schema), engine.QuoteName(tm.RelName)))
 		}
 	}
 	// 7.2b v1.0.63（B-8）：IDENTITY 列的序列由 CREATE TABLE 自动创建，
@@ -2831,24 +3845,51 @@ func BuildDdlStatements(dbDir string, tm *engine.TableMeta, version int, isKB bo
 	return stmts, seqSync, warn
 }
 
-// buildCompositeAttrs 读取 pg_attribute(1249) 按 attrelid 聚合字段（复合类型行类型）
+// buildCompositeAttrs 读取 pg_attribute(1249) 按 attrelid 聚合字段（复合类型行类型）。
+// 金仓 ALTER 可能为同一 attnum 留下多代目录行：必须按 attnum 去重，优先取最新
+// 非 dropped 行；若各代均已 dropped，则保留最新 dropped 行以维持 datum 物理槽位。
 func buildCompositeAttrs(dbDir string, version int, isKB bool) map[uint32][]*datatype.AttrRow {
 	datatype.CompositeAttrs = map[uint32][]*datatype.AttrRow{}
 	path := filepath.Join(dbDir, strconv.Itoa(PG_ATTRIBUTE_RELFILE))
 	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
 		return datatype.CompositeAttrs
 	}
+	rows := map[uint32][]*datatype.AttrRow{}
 	for tup := range engine.IterSysTuples(path, version, isKB) {
 		ar := engine.AttrFields(tup, version, isKB)
-		if ar == nil || ar.AttRelID == 0 || ar.AttNum < 1 || ar.AttIsDropped {
+		if ar == nil || ar.AttRelID == 0 || ar.AttNum < 1 {
 			continue
 		}
-		datatype.CompositeAttrs[ar.AttRelID] = append(datatype.CompositeAttrs[ar.AttRelID], ar)
+		rows[ar.AttRelID] = append(rows[ar.AttRelID], ar)
 	}
-	for _, list := range datatype.CompositeAttrs {
-		sort.Slice(list, func(i, j int) bool { return list[i].AttNum < list[j].AttNum })
+	for relID, list := range rows {
+		datatype.CompositeAttrs[relID] = dedupeCompositeAttrs(list)
 	}
 	return datatype.CompositeAttrs
+}
+
+func dedupeCompositeAttrs(rows []*datatype.AttrRow) []*datatype.AttrRow {
+	type attKey struct {
+		rel uint32
+		num int
+	}
+	best := map[attKey]*datatype.AttrRow{}
+	for _, a := range rows {
+		if a == nil || a.AttRelID == 0 || a.AttNum < 1 {
+			continue
+		}
+		key := attKey{rel: a.AttRelID, num: a.AttNum}
+		if old := best[key]; old == nil || (!a.AttIsDropped && old.AttIsDropped) ||
+			(a.AttIsDropped == old.AttIsDropped && a.TXmin >= old.TXmin) {
+			best[key] = a
+		}
+	}
+	out := make([]*datatype.AttrRow, 0, len(best))
+	for _, a := range best {
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].AttNum < out[j].AttNum })
+	return out
 }
 
 // ScanDynamic：动态类型解码所需的目录扫描（v1.0.57 目录重构）。
@@ -2868,6 +3909,7 @@ func ScanDynamic(dbDir string, version int, isKB bool) *datatype.DynamicScan {
 	rcNames, rcNamespaces := buildRegclassNameMaps(dbDir, version, isKB)
 	defs := buildTypeDefs(dbDir, version, isKB)
 	return &datatype.DynamicScan{
+		IsKB:               isKB,
 		KbOracleMode:       detectKbOracleMode(dbDir),
 		KbMysqlMode:        isKB && detectKbMysqlMode(defs),
 		RegClassNames:      rcNames,
@@ -2884,6 +3926,8 @@ func ScanDynamic(dbDir string, version int, isKB bool) *datatype.DynamicScan {
 		RegDict:   buildRegTSNamed(dbDir, version, isKB, pgTSDictRelFile, map[string]bool{"pg_ts_dict": true, "sys_ts_dict": true}),
 		RegRole:   BuildRoleNameMap(dbDir),
 		RegColl:   buildRegCollInfos(dbDir, version, isKB),
+		// v1.4.4（十审 P2）：自定义 range/multirange 定义（pg_range 3541）。
+		RangeDefs: buildRangeDefs(dbDir, version, isKB),
 	}
 }
 
@@ -2900,6 +3944,10 @@ func BuildOperatorMap(dbDir string, version int, isKB bool) map[uint32]nt.OpInfo
 	if len(cols) == 0 {
 		return m
 	}
+	// v1.4.0（七审③）：namespaceMap 提升到循环外——旧写法放进元组循环后，
+	// 每个 pg_operator 元组都全量重扫一遍 pg_namespace（无缓存），pg_operator
+	// 700+ 行 × BuildDdlStatements 每表 1-2 次调用 → 多表库 DDL 生成显著变慢。
+	nsMap := namespaceMap(dbDir, version, isKB)
 	for tup := range engine.IterSysTuples(p, version, isKB) {
 		if !tup.IsLive() {
 			continue
@@ -2913,7 +3961,14 @@ func BuildOperatorMap(dbDir string, version int, isKB bool) map[uint32]nt.OpInfo
 		if oid == 0 || name == "" {
 			continue
 		}
-		m[oid] = nt.OpInfo{Name: name, Kind: engine.FByte(f, "oprkind")}
+		// v1.4.0（六审 N7）：携带所属 schema——EXCLUDE 的 WITH 操作符必须限定名，
+		// 非 pg_catalog 的自定义操作符裸名在目标端 search_path 不含其 schema 时
+		// 解析失败或绑到同名错误操作符。
+		ns := "pg_catalog"
+		if n := nsMap[engine.FU32(f, "oprnamespace")]; n != "" {
+			ns = n
+		}
+		m[oid] = nt.OpInfo{Name: name, Kind: engine.FByte(f, "oprkind"), Schema: ns}
 	}
 	return m
 }

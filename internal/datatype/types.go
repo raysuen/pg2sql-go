@@ -165,67 +165,75 @@ func EnumMapSnapshot() map[uint32][]EnumMember {
 }
 
 // ---------- varlena Payload 提取 ----------
-// VarPayload 返回 (Payload, isExternal, extInfo)
-func VarPayload(B []byte) ([]byte, bool, *ExternalInfo) {
+// corruptDatumHex：结构损坏时保留完整 datum（含 varlena 头），避免把截断的
+// payload 当成正常值输出。DecodeValue 出口会统一登记 DefaultHit。
+func corruptDatumHex(B []byte) string { return `\x` + hex.EncodeToString(B) }
+
+// varPayloadChecked 与 VarPayload 的语义相同，但额外返回 ok。损坏外联指针、
+// 越界尺寸以及不足/失败的 4BC 压缩流必须与合法空字符串区分开。
+func varPayloadChecked(B []byte) (payload []byte, external bool, ext *ExternalInfo, ok bool) {
 	if len(B) == 0 {
-		return B, false, nil
+		return nil, false, nil, false
 	}
 	kind, total, _, _ := VarlenaParse(B, 0)
 	switch kind {
 	case VARLENA_EXTERNAL:
-		ext := ParseExternalPointer(B, 0)
-		if ext != nil {
-			return []byte{}, true, ext
+		ext = ParseExternalPointer(B, 0)
+		if ext == nil {
+			return nil, false, nil, false
 		}
-		return []byte{}, false, nil
+		return []byte{}, true, ext, true
 	case VARLENA_1B:
-		p := total - 1
-		if p < 0 {
-			p = 0
+		if total < 1 || total > len(B) {
+			return nil, false, nil, false
 		}
-		if 1+p > len(B) {
-			p = len(B) - 1
-		}
-		return B[1 : 1+p], false, nil
+		return B[1:total], false, nil, true
 	case VARLENA_4B:
-		p := total - 4
-		if p < 0 {
-			p = 0
+		if total < 4 || total > len(B) {
+			return nil, false, nil, false
 		}
-		if 4+p > len(B) {
-			p = len(B) - 4
-		}
-		return B[4 : 4+p], false, nil
+		return B[4:total], false, nil, true
 	case VARLENA_4BC:
-		// 越界保护：total 来自头部，若头部损坏/字段错位可能超过实际切片
-		if total > len(B) {
-			return []byte{}, false, nil
+		if total < 4 || total > len(B) {
+			return nil, false, nil, false
 		}
 		comp := B[4:total]
-		if len(comp) >= 5 {
-			// 压缩方法位（PGLZ=0/LZ4=1）在 tcinfo 高 2 位，ToastDecompress 按流内方法位分发
-			rawlen := int(U32(comp, 0) & 0x3FFFFFFF)
-			data := ToastDecompress(comp, rawlen, TOAST_COMPRESS_METHOD_PGLZ)
-			if data != nil {
-				return data, false, nil
-			}
-			// v1.0.65 修复（F5）：内联压缩数据解压失败此前完全静默——列被当空串
-			// 导出（既非 NULL 也非 __TOAST_CORRUPT__，与引擎层 TOAST 路径口径
-			// 不一致）。数据流保持不变（占位符经 VarPayload 无法区分语义，
-			// 且会以字面量泄漏进数组/复合元素），但至少留下日志线索。
-			logx.Logf("警告: 内联压缩 varlena 解压失败（压缩后 %d 字节，期望原始 %d 字节），该值导出为空串", len(comp)-4, rawlen)
+		// tcinfo 4B + 至少 1B 压缩流；不足或解压失败均不可伪装成空串。
+		if len(comp) < 5 {
+			return nil, false, nil, false
 		}
+		rawlen := int(U32(comp, 0) & 0x3FFFFFFF)
+		data := ToastDecompress(comp, rawlen, TOAST_COMPRESS_METHOD_PGLZ)
+		if data == nil {
+			return nil, false, nil, false
+		}
+		return data, false, nil, true
+	default:
+		return nil, false, nil, false
+	}
+}
+
+// VarPayload 返回 (Payload, isExternal, extInfo)。保留旧调用接口；需要区分
+// 损坏与合法空值的调用方使用 varPayloadChecked，并由 DecodeValue 统一降级记账。
+func VarPayload(B []byte) ([]byte, bool, *ExternalInfo) {
+	payload, external, ext, ok := varPayloadChecked(B)
+	if !ok {
 		return []byte{}, false, nil
 	}
-	return []byte{}, false, nil
+	return payload, external, ext
 }
 
 // decodeTsquery：移植 PG tsqueryout（tsquery.c infix）中缀输出逻辑
 // TSQueryData = [varlena头][int32 size][QueryItem(12B)*size][operands c-strings]
 // QueryOperand(12B): type(1) weight(1) prefix(1) pad(1) valcrc(4) distance:20/length:12(4)
 // QueryOperator(8B): type(1) oper(1) distance(2) left(4)；union 按 4B 对齐为 12B
+const maxTsqueryInfixDepth = 256
+
 func decodeTsquery(B []byte) string {
-	Payload, _, _ := VarPayload(B)
+	Payload, _, _, ok := varPayloadChecked(B)
+	if !ok {
+		return corruptDatumHex(B)
+	}
 	// v1.0.63 修复（B-9）：空 tsquery 的 payload 只有 4 字节（size=0），旧实现
 	// 先撞上 len<8 守卫退化成 \x 十六进制，psql 回灌时 E'\\x2000…' 会被
 	// tsquery_in 当成一个词元（静默变成"匹配 x2000000000000000"的错误查询）。
@@ -237,23 +245,30 @@ func decodeTsquery(B []byte) string {
 	}
 	// v1.0.63（C-1）：删除生产代码里的 DBG_TSQ 调试钩子（向 stderr 打印原始字节）。
 	if len(Payload) < 8 {
-		return DecodeDefault(B)
+		return corruptDatumHex(B)
 	}
 	size := int(int32(binary.LittleEndian.Uint32(Payload)))
-	if size <= 0 {
-		return DecodeDefault(B) // 负 size = 损坏数据
+	if size <= 0 || size > (len(Payload)-4)/12 {
+		return corruptDatumHex(B) // 负 size 或条目计数越界 = 损坏数据
 	}
 	itemsStart := 4
 	itemsEnd := itemsStart + 12*size
 	if itemsEnd > len(Payload) {
-		return DecodeDefault(B)
+		return corruptDatumHex(B)
 	}
 	operands := Payload[itemsEnd:]
 	curPos := 0
+	failed := false
 	var sb strings.Builder
-	var infix func(out *strings.Builder, parentPriority int, rightPhraseOp bool)
-	infix = func(out *strings.Builder, parentPriority int, rightPhraseOp bool) {
-		if curPos >= size {
+	var infix func(out *strings.Builder, parentPriority int, rightPhraseOp bool, depth int)
+	infix = func(out *strings.Builder, parentPriority int, rightPhraseOp bool, depth int) {
+		if failed {
+			return
+		}
+		// QueryItem 链完全来自磁盘，递归深度必须设上限；超限或操作数不足时
+		// 丢弃已格式化的部分结果，整体退回完整 datum 的 hex。
+		if depth > maxTsqueryInfixDepth || curPos >= size {
+			failed = true
 			return
 		}
 		item := Payload[itemsStart+12*curPos : itemsStart+12*curPos+12]
@@ -266,12 +281,16 @@ func decodeTsquery(B []byte) string {
 			length := wordBits & 0xFFF // 低 12 位
 			distance := wordBits >> 12 // 高 20 位
 			if int(distance)+int(length) > len(operands) {
-				curPos++
+				failed = true
 				return
 			}
-			op := operands[distance : distance+length]
+			// v1.4.4（八审 P1）：操作数词素按库编码解码后再转义，不能逐裸字节输出
+			// ——GBK 等非 UTF8 集群会乱码。' 与 \ 均为 ASCII，对解码后的 UTF8 串按
+			// 字节翻倍不会误伤多字节字符（其字节均 >=0x80）。
+			op := charset.DecodeBytes(operands[distance : distance+length])
 			out.WriteByte('\'')
-			for _, ch := range op {
+			for i := 0; i < len(op); i++ {
+				ch := op[i]
 				if ch == '\'' || ch == '\\' {
 					out.WriteByte(ch)
 				}
@@ -309,6 +328,9 @@ func decodeTsquery(B []byte) string {
 				priority = 1
 			case 4: // OP_PHRASE
 				priority = 3
+			default:
+				failed = true
+				return
 			}
 			distance := int(int16(binary.LittleEndian.Uint16(item[2:4])))
 			needParen := priority < parentPriority || (oper == 4 && rightPhraseOp)
@@ -318,13 +340,19 @@ func decodeTsquery(B []byte) string {
 			curPos++
 			if oper == 1 { // NOT 一元
 				out.WriteByte('!')
-				infix(out, priority, false)
+				infix(out, priority, false, depth+1)
 			} else {
 				// 与 PG infix 完全一致：先递归右子树（暂存到临时 buf），
 				// 再递归左子树（写主 buf），最后在主 buf 追加 " op " + 右子树文本
 				var rightBuf strings.Builder
-				infix(&rightBuf, priority, oper == 4) // right
-				infix(out, priority, false)           // left
+				infix(&rightBuf, priority, oper == 4, depth+1) // right
+				if failed {
+					return
+				}
+				infix(out, priority, false, depth+1) // left
+				if failed {
+					return
+				}
 				switch oper {
 				case 2:
 					out.WriteString(" & ")
@@ -343,10 +371,14 @@ func decodeTsquery(B []byte) string {
 				out.WriteString(" )")
 			}
 		default:
-			curPos++
+			failed = true
+			return
 		}
 	}
-	infix(&sb, -1, false)
+	infix(&sb, -1, false, 0)
+	if failed || curPos != size {
+		return corruptDatumHex(B)
+	}
 	return sb.String()
 }
 
@@ -406,23 +438,20 @@ func decodeInt8(B []byte) string {
 }
 
 func DecodeInt16KB(B []byte) string {
-	// 金仓 int16（4659）：16 字节小端有符号
-	// B6 修复：统一 big.Int 补码处理，修复两处缺陷：
-	//   ① 原 hi==^0 分支用 int64(lo) 直接返回，lo<2^63 时符号完全颠倒（负值输出为正）；
-	//   ② 原 big.Int 分支 2^128-1-v 再 Neg 恒多减 1（min int128 got=-2^127+1）。
-	if len(B) < 16 {
-		return "0"
+	lo := int64(binary.LittleEndian.Uint64(B[:8]))
+	hi := int64(binary.LittleEndian.Uint64(B[8:16]))
+	if hi == 0 {
+		return strconv.FormatInt(lo, 10)
 	}
-	lo := binary.LittleEndian.Uint64(B[:8])
-	hi := binary.LittleEndian.Uint64(B[8:16])
-	bi := new(big.Int).SetUint64(hi)
-	bi.Lsh(bi, 64)
-	bi.Or(bi, new(big.Int).SetUint64(lo))
-	if bi.Bit(127) == 1 {
-		// 16 字节补码负数：减 2^128（等价 v - 2^128）
-		bi.Sub(bi, new(big.Int).Lsh(big.NewInt(1), 128))
+	base := big.NewInt(1000000000000000000)
+	v := new(big.Int).Mul(big.NewInt(hi), base)
+	low := big.NewInt(lo)
+	if hi < 0 {
+		v.Sub(v, low)
+	} else {
+		v.Add(v, low)
 	}
-	return bi.String()
+	return v.String()
 }
 
 // fmtFloat：对齐 PG float8out/float4out（PG14+ Ryu 最短十进制表示）。
@@ -466,6 +495,11 @@ func DecodeVarlenaText(B []byte) string {
 
 func decodeText(B []byte) string { return DecodeVarlenaText(B) }
 
+// v1.4.5（十一审 P2，PG12/PG16/PG18 实库 COPY 取证纠正九审）：bpchar(character(n))
+// 磁盘按 typmod 用空格补齐，PG 的 bpcharout 原样输出补齐空格——COPY/psql 实测
+// 'xy'::char(4) 均输出 "xy  "（只有 bpchar→text 强转才裁）。九审误信"bpcharout
+// 裁尾空格"把标量裁掉，导致导出值与源库文本不一致，且与数组元素（本就保留填充）
+// 行为分裂。现恢复原样输出；varchar/text 不补齐（decodeVarchar 不动）。
 func decodeBpchar(B []byte) string { return DecodeVarlenaText(B) }
 
 func decodeVarchar(B []byte) string {
@@ -907,39 +941,52 @@ func decodeTimetz(B []byte) string {
 //	词字符串按 entry 顺序连续存储；若 haspos=1，词后有 2 字节对齐填充 + uint16 位置数 + uint16 WordEntryPos[]
 //
 // WordEntryPos 为 uint16：位 13-0 位置，位 15-14 权重（0=A,1=B,2=C,3=D）
+//
+// v1.4.4（八审 P1，Docker 实库确认）：WordEntry.pos 是词素相对【字符串数据区起点
+// STRPTR = 4 + size*4】的偏移（PG ts_type.h：lexeme = STRPTR(ts) + entry->pos），
+// 不是相对整个 Payload 的绝对偏移。首个词素 pos 恒为 0。旧实现拿 pos 与绝对游标
+// cur 比较（首词素 0 != 4+size*4），把【所有】合法 tsvector 误判损坏 → 整列退化为
+// \x hex（PG 与金仓实测均复现）。改为与 cur-strdata 比较。
 func decodeTsvector(B []byte) string {
-	Payload, _, _ := VarPayload(B)
-	B = Payload
-	if len(B) < 4 {
-		return DecodeDefault(B)
+	Payload, _, _, ok := varPayloadChecked(B)
+	if !ok || len(Payload) < 4 {
+		return corruptDatumHex(B)
 	}
-	size := int32(binary.LittleEndian.Uint32(B[:4]))
-	if size < 0 || 4+int(size)*4 > len(B) {
-		return DecodeDefault(B)
+	size := int(int32(binary.LittleEndian.Uint32(Payload[:4])))
+	if size < 0 || size > (len(Payload)-4)/4 {
+		return corruptDatumHex(B)
 	}
-	cur := 4 + int(size)*4 // data 区起点
-	var parts []string
-	for i := 0; i < int(size); i++ {
-		e := binary.LittleEndian.Uint32(B[4+i*4:])
+	strdata := 4 + size*4 // 字符串数据区起点（STRPTR）
+	cur := strdata
+	parts := make([]string, 0, size)
+	for i := 0; i < size; i++ {
+		e := binary.LittleEndian.Uint32(Payload[4+i*4:])
 		haspos := e & 1
 		l := int((e >> 1) & 0x7FF)
-		if cur+l > len(B) {
-			break
+		// WordEntry.pos 是词素相对字符串数据区起点的偏移；与顺序游标不符说明
+		// 条目/计数已损坏，不能继续输出一个看似合法的部分 tsvector。
+		if int(e>>12) != cur-strdata || l > len(Payload)-cur {
+			return corruptDatumHex(B)
 		}
-		w := string(B[cur : cur+l])
+		// v1.4.4（八审 P1）：词素按库编码解码，不能 string() 裸转——GBK 等非 UTF8
+		// 集群的词素字节直接当 UTF8 会乱码（与全文其它文本解码口径一致）。
+		w := charset.DecodeBytes(Payload[cur : cur+l])
 		cur += l
 		if haspos != 0 {
 			if cur&1 != 0 {
 				cur++ // 2 字节对齐填充
 			}
-			if cur+2 > len(B) {
-				break
+			if cur > len(Payload)-2 {
+				return corruptDatumHex(B)
 			}
-			np := int(binary.LittleEndian.Uint16(B[cur:]))
+			np := int(binary.LittleEndian.Uint16(Payload[cur:]))
 			cur += 2
-			var poss []string
-			for j := 0; j < np && cur+2 <= len(B); j++ {
-				p16 := binary.LittleEndian.Uint16(B[cur:])
+			if np > (len(Payload)-cur)/2 {
+				return corruptDatumHex(B)
+			}
+			poss := make([]string, 0, np)
+			for j := 0; j < np; j++ {
+				p16 := binary.LittleEndian.Uint16(Payload[cur:])
 				cur += 2
 				p := p16 & 0x3FFF
 				wgt := p16 >> 14
@@ -1082,23 +1129,32 @@ func decodeInterval(B []byte) string {
 // ---------- numeric ----------
 func DecodeNumeric(B []byte) string {
 	Payload, _, _ := VarPayload(B)
-	return numericDiskToStr(Payload)
+	s, ok := numericDiskToStr(Payload)
+	if !ok {
+		// v1.4.4（十审 P2）：短/坏 payload 不能静默造值 "0"（截断元组/坏页下
+		// numeric 列被伪造成合法 0 静默错值回灌）；改走损坏记账 \x hex + 告警。
+		return recordCorruptDatum(NUMERICOID, B)
+	}
+	return s
 }
 
-func numericDiskToStr(Payload []byte) string {
+// numericDiskToStr：numeric 剥头后 payload 级解码。返回 ok=false 表示 payload
+// 短/非法（长格式需 ≥4B、短格式需 ≥2B），由调用方 fail-closed（hex/拒绝），
+// 不得静默返回 "0"。供标量 DecodeNumeric、jsonb numeric 标量、数组 numeric_p 共用。
+func numericDiskToStr(Payload []byte) (string, bool) {
 	if len(Payload) < 2 {
-		return "0"
+		return "", false
 	}
 	header := binary.LittleEndian.Uint16(Payload)
 	flags := header & 0xC000
 	if flags == 0xC000 {
 		if header == 0xD000 {
-			return "Infinity"
+			return "Infinity", true
 		}
 		if header == 0xF000 {
-			return "-Infinity"
+			return "-Infinity", true
 		}
-		return "NaN"
+		return "NaN", true
 	}
 	var neg bool
 	var dscale, weight int
@@ -1120,7 +1176,7 @@ func numericDiskToStr(Payload []byte) string {
 	} else {
 		// Long 格式
 		if len(Payload) < 4 {
-			return "0"
+			return "", false
 		}
 		neg = header&0x4000 != 0
 		dscale = int(header & 0x3FFF)
@@ -1188,13 +1244,15 @@ func numericDiskToStr(Payload []byte) string {
 	if neg {
 		result = "-" + result
 	}
-	return result
+	return result, true
 }
 
 // ---------- uuid/json ----------
 func decodeUUID(B []byte) string {
 	if len(B) < 16 {
-		return ""
+		// v1.4.4（八审 P2）：短 datum 走统一记账（\x hex + ShortDatumSummary 告警），
+		// 不能静默返回 ""——uuid 列空串回灌 uuid_in 必失败且无告警。
+		return recordShortDatum(UUIDOID, B)
 	}
 	u := B[:16]
 	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
@@ -1228,56 +1286,96 @@ func jsonbSlice(Payload []byte, lo, hi int) ([]byte, bool) {
 }
 
 func JsonbScalarToText(je uint32, Payload []byte, dataOff, S, e int) string {
+	text, ok := jsonbScalarToTextChecked(je, Payload, dataOff, S, e)
+	if !ok {
+		return corruptDatumHex(Payload)
+	}
+	return text
+}
+
+func jsonbScalarToTextChecked(je uint32, Payload []byte, dataOff, S, e int) (string, bool) {
+	if dataOff < 0 || dataOff > len(Payload) || S < 0 || e < S || e > len(Payload)-dataOff {
+		return "", false
+	}
 	t := je & JENTRY_TYPEMASK
 	switch t {
 	case 0:
 		raw, ok := jsonbSlice(Payload, dataOff+S, dataOff+e)
 		if !ok {
-			return "null"
+			return "", false
 		}
 		j, _ := json.Marshal(charset.DecodeBytes(raw))
-		return string(j)
+		return string(j), true
 	case JENTRY_ISNUM:
 		aligned := dataOff + ((S + 3) &^ 3)
 		raw, ok := jsonbSlice(Payload, aligned, dataOff+e)
 		if !ok {
-			return "null"
+			return "", false
 		}
-		vp, _, _ := VarPayload(raw)
+		vp, _, _, ok := varPayloadChecked(raw)
+		if !ok || len(vp) < 2 {
+			return "", false
+		}
 		return numericDiskToStr(vp)
 	case JENTRY_ISBOOLT:
-		return "true"
+		return "true", e == S
 	case JENTRY_ISBOOLF:
-		return "false"
+		return "false", e == S
 	case JENTRY_ISNULL:
-		return "null"
+		return "null", e == S
 	case JENTRY_ISCONTAIN:
 		aligned := dataOff + ((S + 3) &^ 3)
 		raw, ok := jsonbSlice(Payload, aligned, dataOff+e)
 		if !ok {
-			return "null"
+			return "", false
 		}
-		return jsonbContainerToText(raw)
+		return jsonbContainerToTextChecked(raw)
+	default:
+		return "", false
 	}
-	return "null"
 }
 
 func jsonbContainerToText(Payload []byte) string {
+	text, ok := jsonbContainerToTextChecked(Payload)
+	if !ok {
+		return corruptDatumHex(Payload)
+	}
+	return text
+}
+
+func jsonbContainerToTextChecked(Payload []byte) (string, bool) {
 	if len(Payload) < 4 {
-		return ""
+		return "", false
 	}
 	header := binary.LittleEndian.Uint32(Payload)
 	flags := header & 0xF0000000
 	count := int(header & 0x0FFFFFFF)
-	scalar := flags&JB_FSCALAR != 0
-	isObj := flags&JB_FOBJECT != 0
+	scalar := flags == JB_FSCALAR
+	isObj := flags == JB_FOBJECT
+	isArray := flags == JB_FARRAY
+	if !scalar && !isObj && !isArray {
+		return "", false
+	}
 	nEnt := count
-	if isObj {
+	switch {
+	case scalar:
+		if count != 1 {
+			return "", false
+		}
+	case isObj:
+		// 先按实际 payload 限制计数，避免 count*2 溢出或按损坏计数分配大切片。
+		if count > (len(Payload)-4)/8 {
+			return "", false
+		}
 		nEnt = count * 2
+	case isArray:
+		if count > (len(Payload)-4)/4 {
+			return "", false
+		}
 	}
 	dataOff := 4 + 4*nEnt
 	if dataOff > len(Payload) {
-		return ""
+		return "", false
 	}
 	ents := make([]uint32, nEnt)
 	for i := 0; i < nEnt; i++ {
@@ -1294,15 +1392,25 @@ func jsonbContainerToText(Payload []byte) string {
 		}
 		return off
 	}
-	jlen := func(idx int) int {
+	jlen := func(idx int) (int, bool) {
 		if ents[idx]&JENTRY_HAS_OFF != 0 {
-			return int(ents[idx]&0x0FFFFFFF) - getOffset(idx)
+			return int(ents[idx]&0x0FFFFFFF) - getOffset(idx), true
 		}
-		return int(ents[idx] & 0x0FFFFFFF)
+		return int(ents[idx] & 0x0FFFFFFF), true
 	}
-	emit := func(idx int) string {
+	// 任何条目越界、负长度或未知类型都使整个容器失效；不能输出前半段正常值。
+	dataLen := len(Payload) - dataOff
+	for i := 0; i < nEnt; i++ {
+		S := getOffset(i)
+		l, _ := jlen(i)
+		if S < 0 || l < 0 || S > dataLen || l > dataLen-S {
+			return "", false
+		}
+	}
+	emit := func(idx int) (string, bool) {
 		S := getOffset(idx)
-		return JsonbScalarToText(ents[idx], Payload, dataOff, S, S+jlen(idx))
+		l, _ := jlen(idx)
+		return jsonbScalarToTextChecked(ents[idx], Payload, dataOff, S, S+l)
 	}
 	if scalar {
 		return emit(0)
@@ -1310,16 +1418,18 @@ func jsonbContainerToText(Payload []byte) string {
 	if isObj {
 		var sb strings.Builder
 		sb.WriteString("{")
-		keyOff := 0
 		for i := 0; i < count; i++ {
-			klen := jlen(i)
+			klen, _ := jlen(i)
+			keyOff := getOffset(i)
 			keyRaw, ok := jsonbSlice(Payload, dataOff+keyOff, dataOff+keyOff+klen)
 			if !ok {
-				keyRaw = nil
+				return "", false
+			}
+			v, ok := emit(count + i)
+			if !ok {
+				return "", false
 			}
 			key := charset.DecodeBytes(keyRaw)
-			vs := getOffset(count + i)
-			v := JsonbScalarToText(ents[count+i], Payload, dataOff, vs, vs+jlen(count+i))
 			kj, _ := json.Marshal(key)
 			if i > 0 {
 				sb.WriteString(", ")
@@ -1327,30 +1437,36 @@ func jsonbContainerToText(Payload []byte) string {
 			sb.Write(kj)
 			sb.WriteString(": ")
 			sb.WriteString(v)
-			if ents[i]&JENTRY_HAS_OFF != 0 {
-				keyOff = int(ents[i] & 0x0FFFFFFF)
-			} else {
-				keyOff += int(ents[i] & 0x0FFFFFFF)
-			}
 		}
 		sb.WriteString("}")
-		return sb.String()
+		return sb.String(), true
 	}
 	var sb strings.Builder
 	sb.WriteString("[")
 	for i := 0; i < count; i++ {
+		v, ok := emit(i)
+		if !ok {
+			return "", false
+		}
 		if i > 0 {
 			sb.WriteString(", ")
 		}
-		sb.WriteString(emit(i))
+		sb.WriteString(v)
 	}
 	sb.WriteString("]")
-	return sb.String()
+	return sb.String(), true
 }
 
 func decodeJSONB(B []byte) string {
-	Payload, _, _ := VarPayload(B)
-	return jsonbContainerToText(Payload)
+	Payload, _, _, ok := varPayloadChecked(B)
+	if !ok {
+		return corruptDatumHex(B)
+	}
+	text, ok := jsonbContainerToTextChecked(Payload)
+	if !ok {
+		return corruptDatumHex(B)
+	}
+	return text
 }
 
 // ---------- 数组 ----------
@@ -1404,6 +1520,12 @@ var arrayElemInfo = map[uint32][4]interface{}{
 	// macaddr（6B/'i'）元素间距 8，正是 F2 对齐修复的直接受益者。
 	MACADDROID:  {6, "i", "macaddr", false},
 	MACADDR8OID: {8, "i", "macaddr8", false},
+	// v1.4.4（九审 P2）：xid8 / pg_snapshot / txid_snapshot 数组元素。
+	// xid8（5069）8B byval 'd'；pg_snapshot（5038）/txid_snapshot（2970）varlena，
+	// seg 已剥头 → 走 payload 级 snapshot_p（与标量同一输出格式）。
+	5069: {8, "d", "xid8", false},
+	5038: {-1, "i", "snapshot_p", false},
+	2970: {-1, "i", "snapshot_p", false},
 }
 
 // v1.2.28（审计 #5 配套）：arrayElemOID 已删除——该表既有大量同类错误映射
@@ -1413,10 +1535,11 @@ var arrayElemInfo = map[uint32][4]interface{}{
 var alignSizes = map[string]int{"c": 1, "S": 2, "i": 4, "d": 8}
 
 func arrayElemText(Payload []byte, pos int, elemOID uint32) (string, int) {
+	start := pos
 	// v1.0.48 修复（P0-A5）：三个 varlena 分支原先都没有 pos 边界检查，
 	// dataoffset 损坏、或前一元素推进过头时 Payload[pos] 直接越界 panic。
 	if pos < 0 || pos >= len(Payload) {
-		return "", len(Payload)
+		return "", start
 	}
 	// v1.0.48 修复（P1-F1）：枚举元素。枚举在磁盘上是 4 字节成员 OID，
 	// 必须经 EnumMap 还原标签；原实现无此分支，枚举数组整列退化成 \x 十六进制。
@@ -1425,7 +1548,7 @@ func arrayElemText(Payload []byte, pos int, elemOID uint32) (string, int) {
 	if eo := enumBaseOID(elemOID); eo != 0 {
 		if em, ok := EnumMapSnapshot()[eo]; ok {
 			if pos+4 > len(Payload) {
-				return "", len(Payload)
+				return "", start
 			}
 			mo := binary.LittleEndian.Uint32(Payload[pos:])
 			for _, m := range em {
@@ -1450,30 +1573,38 @@ func arrayElemText(Payload []byte, pos int, elemOID uint32) (string, int) {
 			if first&1 != 0 {
 				total := int(first >> 1)
 				if total < 1 || pos+total > len(Payload) {
-					return "", len(Payload)
+					return "", start
 				}
 				seg := Payload[pos+1 : pos+total]
 				if degrade {
 					return charset.DecodeBytes(seg), pos + total
 				}
-				return callElemDecoder(fn, seg), pos + total
+				text, ok := callElemDecoder(fn, seg)
+				if !ok {
+					return "", start
+				}
+				return text, pos + total
 			}
 			a := alignSizes[aalign]
 			if a > 1 && pos%a != 0 {
 				pos = (pos + a - 1) &^ (a - 1)
 			}
 			if pos+4 > len(Payload) {
-				return "", len(Payload)
+				return "", start
 			}
 			total := int(binary.LittleEndian.Uint32(Payload[pos:]) >> 2)
 			if total < 4 || pos+total > len(Payload) {
-				return "", len(Payload)
+				return "", start
 			}
 			seg := Payload[pos+4 : pos+total]
 			if degrade {
 				return charset.DecodeBytes(seg), pos + total
 			}
-			return callElemDecoder(fn, seg), pos + total
+			text, ok := callElemDecoder(fn, seg)
+			if !ok {
+				return "", start
+			}
+			return text, pos + total
 		}
 		// v1.0.46 修复（float8[]/int8[]/timestamp[] 错位）→ v1.0.65 修正（F1）：
 		// 定长元素【返回未填充的元素尾】——对齐填充由 DecodeArray 调用方统一
@@ -1488,53 +1619,34 @@ func arrayElemText(Payload []byte, pos int, elemOID uint32) (string, int) {
 		// element type" + CopyArrayEls→ArrayCastAndSet（att_nominal_alignby）
 		// 是定长元素同样对齐的权威依据；timetz(12/'d') 第 2 元素间距 16。
 		if pos+alen > len(Payload) {
-			return "", len(Payload) // 损坏数据兜底：越界即停止推进
+			return "", start // 损坏数据兜底：越界即停止推进
 		}
 		seg := Payload[pos : pos+alen]
 		if degrade {
 			return charset.DecodeBytes(seg), pos + alen
 		}
-		return callElemDecoder(fn, seg), pos + alen
+		text, ok := callElemDecoder(fn, seg)
+		if !ok {
+			return "", start
+		}
+		return text, pos + alen
 	}
 	// 未知元素类型：先查方案 C 动态类型定义（v1.0.16）
 	if DynamicTypeDefs != nil {
 		if td, ok := DynamicTypeDefs[elemOID]; ok {
-			// v1.0.48 修复（P1-F1）：复合类型元素（如 contact[]）走 DecodeComposite，
-			// 与标量复合列同一条解码链路；原实现落 decodeBytes 输出 \x hex。
-			// 注意 DecodeComposite 内部自己剥 varlena 头（与 DecodeValue 调用约定一致），
-			// 必须喂【含头】的完整字节，不能像 decodeBytes 那样先剥头。
-			wantFull := td.Type == 'c'
-			dec := func(B []byte) string { return charset.DecodeBytes(B) }
-			if wantFull {
-				dec = func(B []byte) string { return DecodeComposite(elemOID, B) }
-			} else if DynamicDecoders != nil {
-				if d, ok2 := DynamicDecoders[elemOID]; ok2 {
-					dec = d
+			if td.Len < 0 { // varlena 元素保留完整头，动态解码器与标量 datum 约定一致
+				if pos >= len(Payload) {
+					return "", start
 				}
-			}
-			if td.Len < 0 { // varlena 元素
-				first := Payload[pos]
-				if first&1 != 0 {
-					total := int(first >> 1)
-					if total < 1 || pos+total > len(Payload) {
-						return "", len(Payload)
-					}
-					if wantFull {
-						return dec(Payload[pos : pos+total]), pos + total
-					}
-					return dec(Payload[pos+1 : pos+total]), pos + total
+				align := dynElemAlign(elemOID)
+				if align > 1 && !isShortVarlena(Payload[pos]) {
+					pos = pgAlignNominal(pos+4, align) - 4
 				}
-				if pos+4 > len(Payload) {
-					return "", len(Payload)
+				kind, total, _, _ := VarlenaParse(Payload, pos)
+				if kind == "" || kind == VARLENA_EXTERNAL || total < 1 || pos+total > len(Payload) {
+					return "", start
 				}
-				total := int(binary.LittleEndian.Uint32(Payload[pos:]) >> 2)
-				if total < 4 || pos+total > len(Payload) {
-					return "", len(Payload)
-				}
-				if wantFull {
-					return dec(Payload[pos : pos+total]), pos + total
-				}
-				return dec(Payload[pos+4 : pos+total]), pos + total
+				return DecodeValue(elemOID, Payload[pos:pos+total]), pos + total
 			}
 			// 定长元素：返回元素尾（未填充）；对齐填充由 DecodeArray 调用方统一处理
 			//（v1.0.65 修复 F2：macaddr 6B/'i' 等定长元素同样按 typalign 对齐，
@@ -1542,9 +1654,9 @@ func arrayElemText(Payload []byte, pos int, elemOID uint32) (string, int) {
 			// align 倍数的类型成立）
 			if td.Len > 0 {
 				if pos+td.Len > len(Payload) {
-					return "", len(Payload)
+					return "", start
 				}
-				return dec(Payload[pos : pos+td.Len]), pos + td.Len
+				return DecodeValue(elemOID, Payload[pos:pos+td.Len]), pos + td.Len
 			}
 		}
 	}
@@ -1554,7 +1666,7 @@ func arrayElemText(Payload []byte, pos int, elemOID uint32) (string, int) {
 	if roid, ok := multiRangeRanges[elemOID]; ok {
 		kind, total, _, _ := VarlenaParse(Payload, pos)
 		if kind == "" || total < 1 || pos+total > len(Payload) {
-			return "", len(Payload)
+			return "", start
 		}
 		return decodeMultiRange(Payload[pos:pos+total], roid), pos + total
 	}
@@ -1563,72 +1675,77 @@ func arrayElemText(Payload []byte, pos int, elemOID uint32) (string, int) {
 	if first&1 != 0 {
 		total := int(first >> 1)
 		if total < 1 || pos+total > len(Payload) {
-			return "", len(Payload)
+			return "", start
 		}
 		return charset.DecodeBytes(Payload[pos+1 : pos+total]), pos + total
 	}
 	if pos+4 > len(Payload) {
-		return "", len(Payload)
+		return "", start
 	}
 	total := int(binary.LittleEndian.Uint32(Payload[pos:]) >> 2)
 	if total < 4 || pos+total > len(Payload) {
-		return "", len(Payload)
+		return "", start
 	}
 	return charset.DecodeBytes(Payload[pos+4 : pos+total]), pos + total
 }
 
-func callElemDecoder(fn string, seg []byte) string {
+func callElemDecoder(fn string, seg []byte) (string, bool) {
 	switch fn {
 	case "bool":
-		return decodeBool(seg)
+		return decodeBool(seg), true
 	case "char":
-		return decodeChar(seg)
+		return decodeChar(seg), true
 	case "name":
-		return decodeName(seg)
+		return decodeName(seg), true
 	case "int8":
-		return decodeInt8(seg)
+		return decodeInt8(seg), true
 	case "int2":
-		return decodeInt2(seg)
+		return decodeInt2(seg), true
 	case "int4":
-		return decodeInt4(seg)
+		return decodeInt4(seg), true
 	case "oid":
-		return decodeOid(seg)
+		return decodeOid(seg), true
 	case "float4":
-		return decodeFloat4(seg)
+		return decodeFloat4(seg), true
 	case "float8":
-		return decodeFloat8(seg)
+		return decodeFloat8(seg), true
 	case "date":
-		return DecodeDate(seg)
+		return DecodeDate(seg), true
 	case "time":
-		return decodeTime(seg)
+		return decodeTime(seg), true
 	case "timestamp":
-		return decodeTimestamp(seg)
+		return decodeTimestamp(seg), true
 	case "timestamptz":
-		return decodeTimestamptz(seg)
+		return decodeTimestamptz(seg), true
 	case "timetz":
-		return decodeTimetz(seg)
+		return decodeTimetz(seg), true
 	case "interval":
-		return decodeInterval(seg)
+		return decodeInterval(seg), true
 	case "uuid":
-		return decodeUUID(seg)
+		return decodeUUID(seg), true
 	case "jsonb":
-		return decodeJSONB(seg)
+		return decodeJSONB(seg), true
 	// v1.0.63 修复（A-2）：payload 级解码器——seg 已剥 varlena 头，
 	// 上面对应的 decodeBytea/DecodeNumeric/decodeJSONB 都会再剥一次。
 	case "bytea_p":
-		return "\\x" + hex.EncodeToString(seg)
+		return "\\x" + hex.EncodeToString(seg), true
 	case "numeric_p":
 		return numericDiskToStr(seg)
 	case "jsonb_p":
-		return jsonbContainerToText(seg)
+		return jsonbContainerToTextChecked(seg)
 	case "aclitem":
-		return decodeAclitem(seg)
+		return decodeAclitem(seg), true
 	case "macaddr":
-		return decodeMacaddr(seg)
+		return decodeMacaddr(seg), true
 	case "macaddr8":
-		return decodeMacaddr8(seg)
+		return decodeMacaddr8(seg), true
+	// v1.4.4（九审 P2）：xid8 元素 8B 直解；snapshot_p 的 seg 已剥 varlena 头。
+	case "xid8":
+		return decodeXid8(seg), true
+	case "snapshot_p":
+		return snapshotPayloadToStr(seg)
 	}
-	return charset.DecodeBytes(seg)
+	return charset.DecodeBytes(seg), true
 }
 
 // maxArrayElems：单个数组值的元素数上限（v1.0.48）。
@@ -1684,12 +1801,25 @@ func dynElemAlign(elemOID uint32) int {
 }
 
 func DecodeArray(B []byte) string {
-	Payload, _, _ := VarPayload(B)
+	// 数组损坏必须整体退化为可逆 hex；DecodeDefault 在无 NUL 时会透传明文，
+	// 不能用于此处，否则截断数组可能伪装成合法数组字面量。
+	DecodeDefault := func([]byte) string { return arrayCorruptHex(B) }
+	kind, total, _, _ := VarlenaParse(B, 0)
+	if len(B) == 0 || kind == "" || kind == VARLENA_EXTERNAL || total > len(B) {
+		return arrayCorruptHex(B)
+	}
+	Payload, external, _ := VarPayload(B)
+	if external || len(Payload) == 0 {
+		return arrayCorruptHex(B)
+	}
 	if len(Payload) < 12 {
-		return "{}"
+		return arrayCorruptHex(B)
 	}
 	ndim := int(int32(binary.LittleEndian.Uint32(Payload)))
 	dataoffset := int(int32(binary.LittleEndian.Uint32(Payload[4:])))
+	if dataoffset < 0 {
+		return arrayCorruptHex(B)
+	}
 	elemtype := binary.LittleEndian.Uint32(Payload[8:])
 	// v1.2.12 修复（A2）：ndim 合法值只有 0..6（0 = 空数组）。ndim<0 或 >6
 	// 只可能是头部损坏；旧实现与合法空数组一样返回 "{}"、不计降级、不发告警，
@@ -1700,7 +1830,10 @@ func DecodeArray(B []byte) string {
 		return DecodeDefault(B)
 	}
 	if ndim == 0 {
-		return "{}" // 合法空数组（PG array_out 输出 "{}"）
+		if dataoffset != 0 || len(Payload) != 12 {
+			return DecodeDefault(B)
+		}
+		return "{}"
 	}
 	dims := make([]int, ndim)
 	lbs := make([]int, ndim)
@@ -1734,25 +1867,56 @@ func DecodeArray(B []byte) string {
 			needBounds = true
 		}
 	}
-	var nulls []bool
+	// 元素布局必须在按 nelems 分配任何数组之前确定，以便用实际剩余字节
+	// 约束定长数组的元素数，避免损坏维度触发超大 make。
+	elemAlign := 1
+	elemLen := 0
+	varlenaElem := false
+	if info, ok := arrayElemInfo[elemtype]; ok {
+		elemLen = info[0].(int)
+		if elemLen > 0 {
+			elemAlign = alignSizes[info[1].(string)]
+		}
+		varlenaElem = elemLen == -1
+	} else {
+		elemAlign = dynElemAlign(elemtype)
+		if td, ok := DynamicTypeDefs[elemtype]; ok {
+			elemLen = td.Len
+			varlenaElem = td.Len < 0
+		}
+	}
+	// B11：aclitem 元素长度/对齐按目录实测（PG17+: 16B/'d'），覆盖硬编码 {12,"i"}
+	if elemtype == ACLITEMOID {
+		elemLen, elemAlign = aclitemElemLenAlign()
+	}
+
+	var nulls []byte
 	elemOff := bodyOff
+	nonNull := nelems
+	allNull := false
 	if dataoffset > 0 {
 		bmLen := (nelems + 7) / 8
 		// v1.0.35：损坏数据（位图区超长）时返回原始字节兜底，避免 slice panic
-		if bodyOff+bmLen > len(Payload) {
+		if bmLen > len(Payload)-bodyOff {
 			return DecodeDefault(B)
 		}
 		bm := Payload[bodyOff : bodyOff+bmLen]
-		nulls = make([]bool, nelems)
-		allNull := true
+		allNull = true
+		nonNull = 0
 		for i := 0; i < nelems; i++ {
-			nulls[i] = bm[i/8]&(1<<(i%8)) == 0
-			if !nulls[i] {
+			if bm[i/8]&(1<<(i%8)) != 0 {
+				nonNull++
 				allNull = false
 			}
 		}
+		nulls = bm
 		elemOff = dataoffset - 4
 		elemOff = (elemOff + 3) &^ 3
+		// 元素区不得与数组头或 NULL 位图重叠；仅校验 elemOff >= bodyOff 会让
+		// dataoffset 落在位图内时把位图字节当作首个元素，静默输出错误字面量。
+		if elemOff < bodyOff+bmLen {
+			return arrayCorruptHex(B)
+		}
 		// v1.0.46 修复：全 NULL 数组（如 '{NULL,NULL}'::int4[]）的 dataoffset 会指向
 		// 数据区末尾之外（根本没有元素数据），旧守卫 `dataoffset > len(Payload)` 误判为
 		// 损坏数据 → 整列退化成 \x 十六进制原文。全 NULL 时无需读取元素，直接放行。
@@ -1763,7 +1927,21 @@ func DecodeArray(B []byte) string {
 			elemOff = len(Payload)
 		}
 	}
-	texts := make([]string, 0, nelems)
+	remaining := len(Payload) - elemOff
+	if elemLen > 0 && !allNull {
+		if remaining < 0 || nonNull > remaining/elemLen {
+			return DecodeDefault(B)
+		}
+	}
+	// 无位图的 varlena 每个非 NULL 元素至少占 1B；有位图时只需按实际非
+	// NULL 数预留。全 NULL 数组的输出长度由已校验的位图长度间接约束。
+	textCap := nelems
+	if dataoffset > 0 && !allNull {
+		textCap = nonNull
+	} else if varlenaElem && !allNull {
+		textCap = min(nelems, remaining)
+	}
+	texts := make([]string, 0, textCap)
 	pos := elemOff
 	// v1.0.48 修复（P1-F1）：自定义 varlena 元素（复合/域/text 域等）在 PG 里按
 	// 元素类型 typalign 对齐，且对齐基准是【数据区起点 bodyOff】而不是数组头起点。
@@ -1778,30 +1956,26 @@ func DecodeArray(B []byte) string {
 	// timetz(12/'d'，间距 16) 这类 typlen 非 align 倍数的定长类型。
 	// varlena 元素（alen==-1）由 arrayElemText 内部按「1 字节短头探测」处理，
 	// 不能在此补齐（短头元素恰可能落在未对齐位置，att_align_pointer 语义）。
-	elemAlign := 1
-	if info, ok := arrayElemInfo[elemtype]; ok {
-		if alen := info[0].(int); alen > 0 {
-			elemAlign = alignSizes[info[1].(string)]
-		}
-	} else {
-		elemAlign = dynElemAlign(elemtype)
-	}
-	// B11：aclitem 元素长度/对齐按目录实测（PG17+: 16B/'d'），覆盖硬编码 {12,"i"}
-	if elemtype == ACLITEMOID {
-		_, elemAlign = aclitemElemLenAlign()
-	}
 	for i := 0; i < nelems; i++ {
-		if nulls != nil && nulls[i] {
+		if nulls != nil && nulls[i/8]&(1<<(i%8)) == 0 {
 			texts = append(texts, arrayNullSentinel)
 			continue
 		}
-		t, np := arrayElemText(Payload, pos, elemtype)
-		pos = np
-		if elemAlign > 1 {
+		// 对齐发生在读取当前元素之前；最后一个元素之后不要求保存填充，
+		// 否则合法的短头数组会因缺少“尾部无效填充”被误判为截断。
+		if elemAlign > 1 && !varlenaElem {
 			if d := (pos - bodyOff) % elemAlign; d != 0 {
 				pos += elemAlign - d
 			}
 		}
+		if pos < 0 || pos >= len(Payload) {
+			return arrayCorruptHex(B)
+		}
+		t, np := arrayElemText(Payload, pos, elemtype)
+		if np <= pos || np > len(Payload) {
+			return arrayCorruptHex(B)
+		}
+		pos = np
 		texts = append(texts, t)
 	}
 	var elems interface{}
@@ -1881,6 +2055,10 @@ func DecodeArray(B []byte) string {
 		fmt.Fprintf(&pre, "[%d:%d]", lbs[i], lbs[i]+dims[i]-1)
 	}
 	return pre.String() + "=" + body
+}
+
+func arrayCorruptHex(B []byte) string {
+	return recordDefaultHit(0, `\x`+strings.ToUpper(hex.EncodeToString(B)))
 }
 
 // arrayNullSentinel：数组真 NULL 元素的内部标记（PG 文本不含 \x00，安全）；
@@ -2020,26 +2198,33 @@ func decodeMacaddr8(B []byte) string {
 	return strings.Join(parts, ":")
 }
 
-func bitsToStr(Payload []byte) string {
+func bitsToStr(Payload []byte) (string, bool) {
 	if len(Payload) < 4 {
-		return ""
+		return "", false
 	}
 	nbits := int(int32(binary.LittleEndian.Uint32(Payload)))
+	if nbits < 0 {
+		return "", false
+	}
 	data := Payload[4:]
+	need := nbits / 8
+	if nbits%8 != 0 {
+		need++
+	}
+	if need > len(data) {
+		return "", false
+	}
 	var sb strings.Builder
+	sb.Grow(nbits)
 	for i := 0; i < nbits; i++ {
-		byteIdx := i / 8
-		if byteIdx >= len(data) {
-			break
-		}
-		bit := data[byteIdx] & (1 << (7 - (i % 8)))
+		bit := data[i/8] & (1 << (7 - (i % 8)))
 		if bit != 0 {
 			sb.WriteByte('1')
 		} else {
 			sb.WriteByte('0')
 		}
 	}
-	return sb.String()
+	return sb.String(), true
 }
 
 // ---------- 金仓 V9 mysql 模式 BIT 类型（oid 4655, typinput=mysql_bit_in）----------
@@ -2130,8 +2315,15 @@ func BitBinToHex(bin string) string {
 }
 
 func decodeBit(B []byte) string {
-	Payload, _, _ := VarPayload(B)
-	return bitsToStr(Payload)
+	Payload, _, _, ok := varPayloadChecked(B)
+	if !ok {
+		return corruptDatumHex(B)
+	}
+	text, ok := bitsToStr(Payload)
+	if !ok {
+		return corruptDatumHex(B)
+	}
+	return text
 }
 
 // decodeXml 解码 xml 类型（oid 142 / typinput=xml_in）
@@ -2142,10 +2334,10 @@ func decodeXml(B []byte) string {
 	if len(Payload) >= 5 && Payload[0] <= 1 && Payload[1] == 0 && Payload[2] == 0 && Payload[3] == 0 {
 		Payload = Payload[4:] // 跳过 PG 4B 类型标记
 	}
-	if utf8.Valid(Payload) {
-		return string(Payload)
-	}
-	return "\\x" + hex.EncodeToString(Payload)
+	// v1.4.4（八审 P1）：xml 是文本类型，内容按库编码存储。旧实现 utf8.Valid 不达标
+	// 即输出 \x hex，但 xml_in 不接受 hex 字面量——GBK/EUC_CN 等非 UTF8 库的 xml
+	// 回灌必然失败。改走 charset.DecodeBytes（与 text/varchar 同），按库编码转 UTF8。
+	return charset.DecodeBytes(Payload)
 }
 
 // v1.0.47：对齐 PG money_out（PG17 实测 lc_monetary=C 时同样输出 "$12,345.67"）：
@@ -2178,7 +2370,7 @@ func decodeMoney(B []byte) string {
 
 // ---------- 内置缺口类型：pg_lsn / txid_snapshot / reg* / range ----------
 
-// decodePgLsn：pg_lsn（oid 3220，8B）。PG 内部 XLogRecPtr 统一大端序存储。
+// decodePgLsn：pg_lsn（oid 3220，8B）。PG 内部 XLogRecPtr 按主机小端序存储。
 // 输出与 pg_lsn_out 一致：高 32 位/低 32 位大写十六进制，无 0x 前缀。
 func decodePgLsn(B []byte) string {
 	if len(B) < 8 {
@@ -2188,19 +2380,46 @@ func decodePgLsn(B []byte) string {
 	return fmt.Sprintf("%X/%X", uint32(v>>32), uint32(v))
 }
 
-// decodeTxidSnapshot：txid_snapshot（oid 5030）varlena。
-// 磁盘格式（PG txid.h TxidSnapshot）：4B xmin(LE) + 4B xmax(LE) + 4B nxip(LE) + nxip*8B xip(LE)。
-// 输出与 txid_snapshot_out 一致：xmin:xmax: 或 xmin:xmax:xip1,xip2,...
+// decodeXid8：xid8（oid 5069，PG13+，8B FullTransactionId 小端【无符号】，byval）。
+// v1.4.4（九审 P2，Docker 实库确认）：DDL 已识别 xid8/pg_snapshot（app/ddlgen.go），
+// 但 Decoders 此前未注册 → 数据落 DecodeDefault 输出 \x hex，xid8in/pg_snapshot_in
+// 拒收 → 整列回灌失败。xid8out 输出十进制无符号整数（可含 >2^31 的全事务 ID）。
+func decodeXid8(B []byte) string {
+	if len(B) < 8 {
+		return recordShortDatum(5069, B)
+	}
+	return strconv.FormatUint(binary.LittleEndian.Uint64(B), 10)
+}
+
+// decodeTxidSnapshot：txid_snapshot（oid 2970）/ pg_snapshot（oid 5038）varlena。
+// 磁盘格式（PG13+ xid8funcs.c pg_snapshot）：[nxip int32][xmin int64][xmax int64]
+// [nxip*int64 xip]，均小端；xmin/xmax/xip 为 8B FullTransactionId。
+// 输出与 txid_snapshot_out / pg_snapshot_out 一致：xmin:xmax: 或 xmin:xmax:xip1,xip2,...
 func decodeTxidSnapshot(B []byte) string {
-	Payload, _, _ := VarPayload(B)
+	Payload, _, _, ok := varPayloadChecked(B)
 	// v1.0.63（C-1）：删除遗留的 DBG_RANGE 调试钩子（会向 stderr 打印原始字节，
 	// 生产环境既污染日志也泄露数据内容）。
-	// PG 全版本（PG12-18/金仓）txid_snapshot/pg_snapshot 磁盘布局：
-	// [nxip int32][xmin int64][xmax int64][xip int64...]（见 xid.c/xid8funcs.c recv 函数）
-	if len(Payload) < 20 {
-		return DecodeDefault(B)
+	if !ok {
+		return corruptDatumHex(B)
 	}
-	nxip := binary.LittleEndian.Uint32(Payload)
+	s, ok := snapshotPayloadToStr(Payload)
+	if !ok {
+		return corruptDatumHex(B)
+	}
+	return s
+}
+
+// snapshotPayloadToStr：txid_snapshot/pg_snapshot 剥头后的 payload 级解码。
+// PG 全版本（PG12-18/金仓）磁盘布局：[nxip int32][xmin int64][xmax int64][xip int64...]
+// （见 xid.c/xid8funcs.c recv 函数）。供标量 decodeTxidSnapshot 与数组元素共用。
+func snapshotPayloadToStr(Payload []byte) (string, bool) {
+	if len(Payload) < 20 {
+		return "", false
+	}
+	nxip := int(int32(binary.LittleEndian.Uint32(Payload)))
+	if nxip < 0 || nxip > (len(Payload)-20)/8 {
+		return "", false
+	}
 	xmin := binary.LittleEndian.Uint64(Payload[4:])
 	xmax := binary.LittleEndian.Uint64(Payload[12:])
 	var sb strings.Builder
@@ -2209,13 +2428,13 @@ func decodeTxidSnapshot(B []byte) string {
 	sb.WriteString(strconv.FormatUint(xmax, 10))
 	// PG txid_snapshot_out 固定输出 "xmin:xmax:"（尾冒号必须保留，nxip=0 时也是）
 	sb.WriteByte(':')
-	for i := 0; i < int(nxip) && 20+8*i+8 <= len(Payload); i++ {
+	for i := 0; i < nxip; i++ {
 		if i > 0 {
 			sb.WriteByte(',')
 		}
 		sb.WriteString(strconv.FormatUint(binary.LittleEndian.Uint64(Payload[20+8*i:]), 10))
 	}
-	return sb.String()
+	return sb.String(), true
 }
 
 // decodeRegOid：reg* 系列（regclass/regproc/regtype 等，int4 byval，磁盘为 4B oid 小端）。
@@ -2446,6 +2665,17 @@ type rangeSub struct {
 	dec func([]byte) string
 }
 
+// RangeDef：pg_range 目录行（自定义 range 类型）。由 catalog.ScanDynamic 注入，
+// RebuildDynamicDecoders 据此动态注册 range/multirange 解码器（v1.4.4 十审 P2）。
+type RangeDef struct {
+	Subtype    uint32 // rngsubtype：边界元素类型 oid
+	MultitypID uint32 // rngmultitypid：PG14+ 自动生成的 multirange oid（0=无）
+	Collation  uint32 // rngcollation：子类型排序规则 oid（0=默认）
+	Subopc     uint32 // rngsubopc：子类型 opclass oid
+	Canonical  uint32 // rngcanonical：canonical 函数 oid（0=无）
+	Subdiff    uint32 // rngsubdiff：subtype_diff 函数 oid（0=无）
+}
+
 var rangeSubtypes = map[uint32]rangeSub{
 	3904: {4, decodeInt4},        // int4range
 	3926: {8, decodeInt8},        // int8range
@@ -2507,20 +2737,21 @@ func decodeRange(B []byte, oid uint32) string {
 	const baseD = 8         // oid 之后即 datum 偏移 8（4B varlena 头 + 4B oid）
 	d := baseD              // datum 相对读取游标
 	var lo, hi []byte
-	readBound := func() []byte {
+	var okb bool
+	readBound := func() ([]byte, bool) {
 		if sub.wid > 0 {
 			d = pgAlignNominal(d, align)
 			p := d - baseD
 			if p < 0 || p+sub.wid > end {
-				return nil
+				return nil, false
 			}
 			v := Payload[p : p+sub.wid]
 			d += sub.wid
-			return v
+			return v, true
 		}
 		p := d - baseD
 		if p < 0 || p >= end {
-			return nil
+			return nil, false
 		}
 		// att_align_pointer：短 varlena（1B 头）不补齐，其余按 typalign 对齐
 		if !isShortVarlena(Payload[p]) {
@@ -2529,17 +2760,21 @@ func decodeRange(B []byte, oid uint32) string {
 		}
 		kind, total, _, _ := VarlenaParse(Payload, p)
 		if kind == "" || total < 1 || p+total > end {
-			return nil
+			return nil, false
 		}
 		v := Payload[p : p+total] // 含 varlena 头，DecodeNumeric 内部剥
 		d += total
-		return v
+		return v, true
 	}
-	if flags&0x08 == 0 { // 有下界
-		lo = readBound()
+	if flags&(0x08|0x20) == 0 { // 有非 NULL 下界
+		if lo, okb = readBound(); !okb {
+			return DecodeDefault(B)
+		}
 	}
-	if flags&0x10 == 0 { // 有上界
-		hi = readBound()
+	if flags&(0x10|0x40) == 0 { // 有非 NULL 上界
+		if hi, okb = readBound(); !okb {
+			return DecodeDefault(B)
+		}
 	}
 	var sb strings.Builder
 	if flags&0x02 != 0 {
@@ -2578,6 +2813,35 @@ var multiRangeRanges = map[uint32]uint32{
 // 为 'i'=4，int8/timestamp/timestamptz 为 'd'=8）。
 var multiRangeElemAlign = map[uint32]int{
 	3904: 4, 3926: 8, 3906: 4, 3912: 4, 3908: 8, 3910: 8,
+}
+
+// dynRangeOIDs：动态注册的自定义 range/multirange OID。RebuildDynamicDecoders
+// 每次先清除上一轮动态条目（内置 6 range/6 multirange 恒保留），避免换代残留。
+var dynRangeOIDs []uint32
+
+// resetDynamicRanges 清除上一轮动态注册的 range/multirange 条目。
+func resetDynamicRanges() {
+	for _, oid := range dynRangeOIDs {
+		delete(rangeSubtypes, oid)
+		delete(multiRangeElemAlign, oid)
+		delete(multiRangeRanges, oid)
+	}
+	dynRangeOIDs = nil
+}
+
+// rangeSubAlign：pg_type typalign 字节 → 对齐字节数（'d'=8,'i'=4,'s'=2,'c'=1）。
+func rangeSubAlign(align byte) int {
+	switch align {
+	case 'd':
+		return 8
+	case 'i':
+		return 4
+	case 's', 'S':
+		return 2
+	case 'c':
+		return 1
+	}
+	return 4
 }
 
 // decodeMultiRange：multirange 磁盘格式（PG multirangetypes.c 文件头注释）：
@@ -2634,12 +2898,12 @@ func decodeMultiRange(B []byte, rangeOID uint32) string {
 		}
 		var lo, hi []byte
 		var okb bool
-		if flags&0x08 == 0 { // 有下界
+		if flags&(0x08|0x20) == 0 { // 有非 NULL 下界
 			if lo, pos, okb = multiRangeBound(Payload, pos, sub.wid, align); !okb {
 				return DecodeDefault(B)
 			}
 		}
-		if flags&0x10 == 0 { // 有上界
+		if flags&(0x10|0x40) == 0 { // 有非 NULL 上界
 			if hi, pos, okb = multiRangeBound(Payload, pos, sub.wid, align); !okb {
 				return DecodeDefault(B)
 			}
@@ -2739,21 +3003,21 @@ func geomPt(B []byte, off int) string {
 
 func decodePoint(B []byte) string {
 	if len(B) < 16 {
-		return ""
+		return recordShortDatum(600, B) // v1.4.4（八审 P2）：短 datum 记账，不静默丢值
 	}
 	return geomPt(B, 0)
 }
 
 func decodeLseg(B []byte) string {
 	if len(B) < 32 {
-		return ""
+		return recordShortDatum(601, B)
 	}
 	return fmt.Sprintf("[%s,%s]", geomPt(B, 0), geomPt(B, 16))
 }
 
 func decodeBox(B []byte) string {
 	if len(B) < 32 {
-		return ""
+		return recordShortDatum(603, B)
 	}
 	return fmt.Sprintf("%s,%s", geomPt(B, 0), geomPt(B, 16))
 }
@@ -2796,7 +3060,7 @@ func decodePolygon(B []byte) string {
 
 func decodeLine(B []byte) string {
 	if len(B) < 24 {
-		return ""
+		return recordShortDatum(628, B)
 	}
 	a := math.Float64frombits(binary.LittleEndian.Uint64(B))
 	bb := math.Float64frombits(binary.LittleEndian.Uint64(B[8:]))
@@ -2806,7 +3070,7 @@ func decodeLine(B []byte) string {
 
 func decodeCircle(B []byte) string {
 	if len(B) < 24 {
-		return ""
+		return recordShortDatum(718, B)
 	}
 	x := math.Float64frombits(binary.LittleEndian.Uint64(B))
 	y := math.Float64frombits(binary.LittleEndian.Uint64(B[8:]))
@@ -2836,34 +3100,36 @@ func decodePgNodeTree(B []byte) string { return DecodeVarlenaText(B) }
 // （1B/4B/4BC），再跳 20B 数组头（ndim/dataoff/elemtype/dim1/lbound），
 // 按 dim1 截取元素（与 ddl.ParseOidVector 同一语义）。
 func decodeOidvector(B []byte) string {
-	payload, _, _ := VarPayload(B)
-	if len(payload) < 20 {
-		return ""
+	payload, _, _, ok := varPayloadChecked(B)
+	if !ok || len(payload) < 20 {
+		return corruptDatumHex(B)
 	}
+	ndim := int(int32(binary.LittleEndian.Uint32(payload)))
 	dim1 := int(int32(binary.LittleEndian.Uint32(payload[12:16])))
-	if dim1 < 0 || dim1 > 4000 {
-		return ""
+	if ndim != 1 || dim1 < 0 || dim1 > 4000 || dim1 > (len(payload)-20)/4 {
+		return corruptDatumHex(B)
 	}
 	vals := payload[20:]
 	parts := make([]string, 0, dim1)
-	for i := 0; i < dim1 && i*4+4 <= len(vals); i++ {
+	for i := 0; i < dim1; i++ {
 		parts = append(parts, strconv.FormatUint(uint64(binary.LittleEndian.Uint32(vals[i*4:])), 10))
 	}
 	return strings.Join(parts, " ")
 }
 
 func decodeInt2vector(B []byte) string {
-	payload, _, _ := VarPayload(B)
-	if len(payload) < 20 {
-		return ""
+	payload, _, _, ok := varPayloadChecked(B)
+	if !ok || len(payload) < 20 {
+		return corruptDatumHex(B)
 	}
+	ndim := int(int32(binary.LittleEndian.Uint32(payload)))
 	dim1 := int(int32(binary.LittleEndian.Uint32(payload[12:16])))
-	if dim1 < 0 || dim1 > 4000 {
-		return ""
+	if ndim != 1 || dim1 < 0 || dim1 > 4000 || dim1 > (len(payload)-20)/2 {
+		return corruptDatumHex(B)
 	}
 	vals := payload[20:]
 	parts := make([]string, 0, dim1)
-	for i := 0; i < dim1 && i*2+2 <= len(vals); i++ {
+	for i := 0; i < dim1; i++ {
 		parts = append(parts, strconv.Itoa(int(int16(binary.LittleEndian.Uint16(vals[i*2:])))))
 	}
 	return strings.Join(parts, " ")
@@ -2886,13 +3152,13 @@ func DecodeDefault(B []byte) string {
 // 互换（bob=arw/alice 导出成 alice=arw/bob）、PUBLIC 授权项（grantee=0，"=r/alice"）
 // 被误当具名角色导出、PUBLIC 权限静默丢失。owner 自我授权两项对称故此前未暴露。
 // aclitemElemLenAlign：aclitem 元素的磁盘长度/对齐（数组路径用）。
-// B11 修复（v1.0.66）：PG17 起 AclMode 扩为 64 位（acl.h：ai_privs 低 32 位为
-// 权限位、高 32 位为 grant option 位图），AclItem 变 16 字节、pg_type typlen=16/
-// typalign='d'（PG17.6/PG18 实测 + 官方 acl.h 证实）；PG16 及以前（含金仓全系
-// V8R6/V9）为 12 字节、typalign='i'，grant option 在 ai_privs 高 16 位。
-// v1.0.65 的硬编码 {12,"i"} 在 PG17 上从第 2 个元素起全部错位、grant option
-// 静默丢失。以目录 pg_type 实测值（buildTypeDefs 注入）为准，无目录信息时按
-// 12/'i' 兜底（兼容老版本/目录读取失败场景）。
+// B11 修复（v1.0.66）：PG16 起 AclMode 扩为 64 位（uint64 AclMode 随 MAINTAIN
+// 提交进入 PG16，后续撤销 MAINTAIN 时保留），AclItem 变 16 字节、pg_type
+// typlen=16/typalign='d'（PG16/PG17.6/PG18 实测 + 官方 acl.h 证实）；PG15 及
+// 以前（含金仓全系 V8R6/V9）为 12 字节、typalign='i'，grant option 在
+// ai_privs 高 16 位。v1.0.65 的硬编码 {12,"i"} 在 PG16+ 上从第 2 个元素起全部
+// 错位、grant option 静默丢失。以目录 pg_type 实测值（buildTypeDefs 注入）为准，
+// 无目录信息时按 12/'i' 兜底（兼容 PG15-/金仓；仅旧/残缺 meta.json 会落此分支）。
 func aclitemElemLenAlign() (int, int) {
 	if td, ok := DynamicTypeDefs[ACLITEMOID]; ok && td.Len == 16 {
 		return 16, 8
@@ -2902,13 +3168,15 @@ func aclitemElemLenAlign() (int, int) {
 
 func decodeAclitem(B []byte) string {
 	if len(B) < 12 {
-		return "oid:0"
+		// v1.4.4（八审 P2）：短 datum 记账。旧实现返回 "oid:0" 既非合法 aclitem
+		// 文本（缺 =privs）、又无告警， corrupt 权限项被静默吞掉。
+		return recordShortDatum(ACLITEMOID, B)
 	}
 	grantee := binary.LittleEndian.Uint32(B)
 	grantor := binary.LittleEndian.Uint32(B[4:])
 	privs := binary.LittleEndian.Uint32(B[8:])
-	// B11：PG17+ 的 ai_privs 是 64 位——高 32 位为 grant option 位图（独立 4 字节）；
-	// PG16- 的 64 位字段中高 16 位才是 grant option。两种布局 grantee/grantor
+	// B11：PG16+ 的 ai_privs 是 64 位——高 32 位为 grant option 位图（独立 4 字节）；
+	// PG15- 的 32 位 ai_privs 中高 16 位才是 grant option。两种布局 grantee/grantor
 	// 位置相同（均为 grantee 在前，B8 修复对两者同时生效）。
 	goptions := privs >> 16
 	if len(B) >= 16 {
@@ -2968,7 +3236,12 @@ func decodeAclitem(B []byte) string {
 // 硬编码 Decoders 表优先；动态映射覆盖"未知 oid"（金仓实例相关 oid、未来版本新类型等）。
 var DynamicDecoders map[uint32]func([]byte) string
 
-// CompositeAttrs：复合类型 typrelid → 字段行（按 attnum 升序，不含 dropped）
+// dynamicDecoderWidths：动态解码器对应类型的定长宽度（typlen>0 才有）。
+// v1.4.1：域/自定义 base 类型经 DynamicDecoders 派发时，此前绕过 minDecoderWidth
+// 守卫，短 datum 直接喂 decodeInt4 等会越界 panic。此表让动态分支也能预检。
+var dynamicDecoderWidths = map[uint32]int{}
+
+// CompositeAttrs：复合类型 typrelid → 字段行（按 attnum 升序，保留 dropped 以对应物理槽位）
 var CompositeAttrs map[uint32][]*AttrRow
 
 // RecordQuote：PG record_out 的字段转义（对齐 rowtypes.c 判据：
@@ -3047,32 +3320,80 @@ func DecodeComposite(oid uint32, B []byte) string {
 			nulls[i] = body[19+i/8]&(1<<(i%8)) == 0
 		}
 	}
-	if natts > 0 && natts < len(attrs) {
-		attrs = attrs[:natts]
+	byNum := make(map[int]*AttrRow, len(attrs))
+	for _, a := range attrs {
+		byNum[a.AttNum] = a
 	}
-	cols := make([]ColLen, len(attrs))
-	for i, a := range attrs {
-		cols[i] = ColLen{AttLen: a.AttLen, IsVarlena: a.AttLen == -1, AttAlign: a.AttAlign}
+	cols := make([]ColLen, natts)
+	for i := 1; i <= natts; i++ {
+		a := byNum[i]
+		if a == nil {
+			return DecodeDefault(B)
+		}
+		cols[i-1] = ColLen{AttLen: a.AttLen, IsVarlena: a.AttLen == -1, AttAlign: a.AttAlign}
 	}
-	fields := ExtractFieldsDirect(body, dataOff, nulls, cols)
+	fields, badCol := ExtractFieldsDirectEx(body, dataOff, nulls, cols)
+	if badCol >= 0 {
+		// 字段布局损坏后，已解析字段不能作为部分记录输出；整 datum 按字节可逆兜底。
+		return "\\x" + hex.EncodeToString(B)
+	}
 	var sb strings.Builder
 	sb.WriteByte('(')
-	for i, f := range fields {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		if f == nil {
-			// v1.0.48：与 record_out 对齐——NULL 字段输出空（(,)），不是字面量 NULL。
-			// 复合字面量里不带引号的 NULL 会被当成字符串 "NULL"，回灌即错。
+	wrote := false
+	for _, a := range attrs {
+		if a.AttIsDropped {
 			continue
 		}
-		sb.WriteString(RecordQuote(DecodeValue(attrs[i].AttTypID, *f)))
+		if wrote {
+			sb.WriteByte(',')
+		}
+		wrote = true
+		if a.AttNum > natts {
+			continue
+		}
+		f := fields[a.AttNum-1]
+		if f == nil {
+			continue
+		}
+		sb.WriteString(RecordQuote(DecodeValue(a.AttTypID, *f)))
 	}
 	sb.WriteByte(')')
 	return sb.String()
 }
 
 var DynamicTypeDefs map[uint32]*TypeDef
+
+// DynamicRangeDefs：pg_range 注入的自定义 range/multirange 定义（v1.4.4 十审 P2）。
+// 数据解码（RebuildDynamicDecoders）与 DDL 生成（app.emitRangeStmt）共用同一份。
+var DynamicRangeDefs map[uint32]RangeDef
+
+// builtinRangeTypeOIDs：内置 range/multirange（PG12-18/金仓 OID 固定）。
+// IsUserTypeOID 据此把内置 range 排除在"用户自定义类型"之外，保持裸名渲染
+// （int4range 而非 pg_catalog.int4range），与既有 DDL 输出逐字节一致。
+var builtinRangeTypeOIDs = map[uint32]bool{
+	3904: true, 3906: true, 3908: true, 3910: true, 3912: true, 3926: true,
+	4451: true, 4532: true, 4533: true, 4534: true, 4535: true, 4536: true,
+}
+
+// IsUserTypeOID：该 oid 是否为枚举/域/复合/自定义 range 等用户自定义类型。
+// v1.4.2（审计冗余）：app.isUserTypeOID 与 ddl.ddlUserTypeOID 曾各存一份完全
+// 相同的实现，现统一下沉到此，避免口径漂移。
+func IsUserTypeOID(oid uint32) bool {
+	if DynamicTypeDefs == nil {
+		return false
+	}
+	td, ok := DynamicTypeDefs[oid]
+	if !ok || td == nil {
+		return false
+	}
+	switch td.Type {
+	case 'e', 'd', 'c':
+		return true
+	case 'r', 'm':
+		return !builtinRangeTypeOIDs[oid]
+	}
+	return false
+}
 
 // MysqlBitOIDs：typinput=mysql_bit_in 的类型 oid 集合（CSV/SQL 输出层特判用）
 var MysqlBitOIDs = map[uint32]bool{4655: true}
@@ -3133,26 +3454,33 @@ var inputFnDecoders = map[string]func([]byte) string{
 // resolveDecoder 递归解析 oid 对应的解码器：
 // 硬编码表 → 已动态映射 → base 类型按 typinput 函数名 → domain 沿 typbasetype 递归。
 func resolveDecoder(oid uint32, defs map[uint32]*TypeDef, procs map[uint32]string, dd map[uint32]func([]byte) string) func([]byte) string {
-	if dec, ok := Decoders[oid]; ok {
-		return dec
-	}
-	if dec, ok := dd[oid]; ok {
-		return dec
-	}
-	td, ok := defs[oid]
-	if !ok {
-		return nil
-	}
-	if td.Type == 'b' || td.Type == 'e' || td.Type == 'r' {
-		if fn := procs[td.Input]; fn != "" {
-			if dec, ok := inputFnDecoders[fn]; ok {
-				return dec
+	// v1.4.4（十审 P2）：域链改有界迭代。旧裸递归在 pg_type.typbasetype 损坏成环时
+	// 栈溢出整进程崩溃；与 compositeBaseOID/enumBaseOID/isVarlenaOID 同一 maxTypeChainHops
+	// 上限，超限返回 nil（解码时落 DecodeDefault \x hex + DefaultHit 告警，fail-closed）。
+	for hop := 0; hop < maxTypeChainHops; hop++ {
+		if dec, ok := Decoders[oid]; ok {
+			return dec
+		}
+		if dec, ok := dd[oid]; ok {
+			return dec
+		}
+		td, ok := defs[oid]
+		if !ok {
+			return nil
+		}
+		if td.Type == 'b' || td.Type == 'e' || td.Type == 'r' {
+			if fn := procs[td.Input]; fn != "" {
+				if dec, ok := inputFnDecoders[fn]; ok {
+					return dec
+				}
 			}
+			return nil
+		}
+		if td.Type == 'd' && td.Base != 0 {
+			oid = td.Base
+			continue
 		}
 		return nil
-	}
-	if td.Type == 'd' && td.Base != 0 {
-		return resolveDecoder(td.Base, defs, procs, dd)
 	}
 	return nil
 }
@@ -3195,6 +3523,7 @@ var (
 // datatype 自身不做目录 IO（避免与 engine/catalog 形成循环依赖），
 // 由上层在启动时把 catalog.ScanDynamic 注入 DynamicScanner。
 type DynamicScan struct {
+	IsKB           bool
 	KbOracleMode   bool
 	KbMysqlMode    bool
 	RegClassNames  map[uint32]string
@@ -3213,6 +3542,11 @@ type DynamicScan struct {
 	RegDict   map[uint32]RegNamed
 	RegRole   map[uint32]string
 	RegColl   map[uint32]RegNamed
+	// v1.4.4（十审 P2）：自定义 range/multirange（pg_range 3541）。
+	RangeDefs map[uint32]RangeDef
+	// v1.4.3（三审 M1）：regoperator 缺失参数输出 NONE 形态（PG16+）。
+	// 目录路径按版本推导；catalog-json 路径从 meta.json 的 pg_version/is_kb 恢复。
+	RegOperNONEArgs bool
 }
 
 // DynamicScanner 目录扫描回调（app 启动时注册 catalog.ScanDynamic）。
@@ -3231,40 +3565,59 @@ func initDynamicDecoders(dbDir string, version int, isKB bool) int {
 	if PostScanHook != nil {
 		PostScanHook(dbDir, version, isKB)
 	}
-	procs := map[uint32]string{}
 	// v1.2.13：regoperator 缺失参数输出形态（PG16+ 为 NONE，PG12-15/金仓为旧形态）
 	regOperNONEArgs = !isKB && version >= 16
+	var scan *DynamicScan
 	if DynamicScanner != nil {
-		if scan := DynamicScanner(dbDir, version, isKB); scan != nil {
-			// v1.0.47：oracle 兼容模式探测（timestamp 微秒 6 位）与 regclass 反查表。
-			kbOracleMode = isKB && scan.KbOracleMode
-			// v1.2.16（D7）：mysql 兼容模式探测（时间类型文本形态对齐 mysql_out）
-			kbMysqlMode = isKB && scan.KbMysqlMode
-			regClassNames = scan.RegClassNames
-			// v1.2.3（BUG-14）：schema 限定所需的 namespace 映射
-			regClassNamespaces = scan.RegClassNamespaces
-			regNamespaceNames = scan.RegNamespaceNames
-			// v1.2.13：reg* 剩余族反查表（须在 TypeDefs 早退 return 之前赋值）
-			regProcInfos = scan.RegProc
-			regOperInfos = scan.RegOper
-			regConfigInfos = scan.RegConfig
-			regDictInfos = scan.RegDict
-			regRoleNames = scan.RegRole
-			regCollInfos = scan.RegColl
-			DynamicTypeDefs = scan.TypeDefs
-			// v1.2.8：目录换代，清空 char 容器判定缓存（见 char_expr.go）
-			ResetCharContainerKindCache()
-			CompositeAttrs = scan.CompositeAttrs
-			if scan.ProcNames != nil {
-				procs = scan.ProcNames
-			}
+		scan = DynamicScanner(dbDir, version, isKB)
+		if scan != nil {
+			scan.KbOracleMode = isKB && scan.KbOracleMode
+			scan.KbMysqlMode = isKB && scan.KbMysqlMode
+			scan.RegOperNONEArgs = !isKB && version >= 16
+		}
+	}
+	return RebuildDynamicDecoders(scan)
+}
+
+func RebuildDynamicDecoders(scan *DynamicScan) int {
+	resetDynamicRanges()
+	procs := map[uint32]string{}
+	if scan != nil {
+		// aclitem 权限字符表按引擎切换：catalog-json 没有目录扫描时同样必须恢复。
+		KbEngine.Store(scan.IsKB)
+		// v1.0.47：oracle 兼容模式探测（timestamp 微秒 6 位）与 regclass 反查表。
+		kbOracleMode = scan.KbOracleMode
+		// v1.2.16（D7）：mysql 兼容模式探测（时间类型文本形态对齐 mysql_out）
+		kbMysqlMode = scan.KbMysqlMode
+		regClassNames = scan.RegClassNames
+		// v1.2.3（BUG-14）：schema 限定所需的 namespace 映射
+		regClassNamespaces = scan.RegClassNamespaces
+		regNamespaceNames = scan.RegNamespaceNames
+		// v1.2.13：reg* 剩余族反查表（须在 TypeDefs 早退 return 之前赋值）
+		regProcInfos = scan.RegProc
+		regOperInfos = scan.RegOper
+		regConfigInfos = scan.RegConfig
+		regDictInfos = scan.RegDict
+		regRoleNames = scan.RegRole
+		regCollInfos = scan.RegColl
+		regOperNONEArgs = scan.RegOperNONEArgs
+		DynamicTypeDefs = scan.TypeDefs
+		DynamicRangeDefs = scan.RangeDefs
+		// v1.2.8：目录换代，清空 char 容器判定缓存（见 char_expr.go）
+		ResetCharContainerKindCache()
+		CompositeAttrs = scan.CompositeAttrs
+		if scan.ProcNames != nil {
+			procs = scan.ProcNames
 		}
 	}
 	if len(DynamicTypeDefs) == 0 {
 		DynamicDecoders = nil
+		DynamicRangeDefs = nil
+		dynamicDecoderWidths = map[uint32]int{}
 		return -1
 	}
 	dd := map[uint32]func([]byte) string{}
+	dynamicDecoderWidths = map[uint32]int{}
 	// 收集 mysql_bit_in 类型 oid（CSV/SQL 输出特判）
 	for oid, td := range DynamicTypeDefs {
 		if fn := procs[td.Input]; fn == "mysql_bit_in" {
@@ -3280,6 +3633,9 @@ func initDynamicDecoders(dbDir string, version int, isKB bool) int {
 			if fn := procs[td.Input]; fn != "" {
 				if dec, ok := inputFnDecoders[fn]; ok {
 					dd[oid] = dec
+					if td.Len > 0 {
+						dynamicDecoderWidths[oid] = td.Len
+					}
 				}
 			}
 		}
@@ -3302,6 +3658,40 @@ func initDynamicDecoders(dbDir string, version int, isKB bool) int {
 			dd[oid] = DecodeArray
 		}
 	}
+	// 2.5) 自定义 range/multirange（v1.4.4 十审 P2）：pg_range 注入的 RangeDefs。
+	// 必须在 domain 循环之前——"域 over 自定义 range"靠 resolveDecoder 命中 dd[rangeOID]，
+	// range 未注册前域循环拿到的恒为 nil（与数组先于域同理）。
+	if scan != nil {
+		for rangeOID, rd := range scan.RangeDefs {
+			if _, ok := Decoders[rangeOID]; ok {
+				continue // 内置硬编码优先
+			}
+			st := DynamicTypeDefs[rd.Subtype]
+			if st == nil {
+				continue
+			}
+			dec := resolveDecoder(rd.Subtype, DynamicTypeDefs, procs, dd)
+			if dec == nil {
+				continue
+			}
+			wid := st.Len
+			if wid < 0 {
+				wid = 0 // varlena 子类型内嵌，带 4B 长度前缀
+			}
+			rangeSubtypes[rangeOID] = rangeSub{wid, dec}
+			multiRangeElemAlign[rangeOID] = rangeSubAlign(st.Align)
+			roid := rangeOID
+			dd[rangeOID] = func(B []byte) string { return decodeRange(B, roid) }
+			dynRangeOIDs = append(dynRangeOIDs, rangeOID)
+			if rd.MultitypID != 0 {
+				if _, ok := Decoders[rd.MultitypID]; !ok {
+					multiRangeRanges[rd.MultitypID] = rangeOID
+					dd[rd.MultitypID] = func(B []byte) string { return decodeMultiRange(B, roid) }
+					dynRangeOIDs = append(dynRangeOIDs, rd.MultitypID)
+				}
+			}
+		}
+	}
 	// 3) domain：沿 typbasetype 递归
 	for oid, td := range DynamicTypeDefs {
 		if _, ok := Decoders[oid]; ok {
@@ -3313,6 +3703,10 @@ func initDynamicDecoders(dbDir string, version int, isKB bool) int {
 		if td.Type == 'd' && td.Base != 0 {
 			if dec := resolveDecoder(td.Base, DynamicTypeDefs, procs, dd); dec != nil {
 				dd[oid] = dec
+				// 域的 typlen 由 PG 定义为基类型 typlen，可直接作为定长宽度。
+				if td.Len > 0 {
+					dynamicDecoderWidths[oid] = td.Len
+				}
 			}
 		}
 	}
@@ -3328,11 +3722,68 @@ var arrayTypeOIDs = map[uint32]bool{
 	1027: true, 1028: true, 1040: true, 1041: true, 1034: true, 1115: true,
 	1182: true, 1183: true, 1185: true, 1187: true, 1231: true, 1263: true,
 	1270: true, 1561: true, 1563: true, 2951: true, 3807: true,
+	// v1.4.4（九审 P2）：xid8[] / pg_snapshot[] / txid_snapshot[]（PG13+）。
+	271: true, 5039: true, 2971: true,
+}
+
+// knownVarlenaOIDs：硬编码解码器中所有接收完整 varlena datum 的类型。
+// 动态域沿 typbasetype 解析；复合类型虽然 typlen=-1，但不是 varlena，不能误判。
+var knownVarlenaOIDs = map[uint32]bool{
+	BYTEAOID: true, 8013: true, // bytea / blob
+	TEXTOID: true, 8014: true, // text / clob
+	BPCHAROID: true, VARCHAROID: true, UNKNOWNOID: true,
+	JSONOID: true, JSONBOID: true, 7024: true, // json / jsonb / 金仓 mysql json
+	XMLOID: true, PG_NODE_TREE: true,
+	NUMERICOID: true, BITOID: true, VARBITOID: true, 4655: true,
+	3383: true, 3384: true, // 金仓 binary/varbinary
+	OIDVECTOROID: true, INT2VECTOROID: true,
+	2970: true, 3614: true, 3615: true, // txid_snapshot / tsvector / tsquery
+	5038: true, // pg_snapshot（PG13+，与 txid_snapshot 同布局，8B FullTransactionId）
+	3361: true, 3402: true, 5017: true,
+}
+
+func isVarlenaOID(oid uint32) bool {
+	if knownVarlenaOIDs[oid] || arrayTypeOIDs[oid] {
+		return true
+	}
+	if _, ok := rangeSubtypes[oid]; ok {
+		return true
+	}
+	if _, ok := multiRangeRanges[oid]; ok {
+		return true
+	}
+	cur := oid
+	for i := 0; i < maxTypeChainHops; i++ {
+		td, ok := DynamicTypeDefs[cur]
+		if !ok {
+			return false
+		}
+		switch td.Type {
+		case 'b':
+			return td.Len < 0
+		case 'd':
+			if td.Base == 0 {
+				return false
+			}
+			cur = td.Base
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func DecodeValue(oid uint32, raw []byte) string {
 	if raw == nil {
 		return "NULL"
+	}
+	// 外联 datum 必须先由 engine 的 TOAST 路径重组；若仍到达此处，说明缺少
+	// 上下文或指针损坏。4BC 不足/解压失败也同样不能经过旧 VarPayload 静默变空串。
+	if isVarlenaOID(oid) {
+		_, external, _, ok := varPayloadChecked(raw)
+		if !ok || external {
+			return recordCorruptDatum(oid, raw)
+		}
 	}
 	// 枚举类型（B7 修复：EnumMap 改 atomic 快照读）
 	// v1.2.10：枚举判断走 enumBaseOID——"域 over 枚举"（如 create domain d as mood、
@@ -3360,6 +3811,11 @@ func DecodeValue(oid uint32, raw []byte) string {
 		}
 		if DynamicDecoders != nil {
 			if dec2, ok2 := DynamicDecoders[oid]; ok2 {
+				// v1.4.1：动态解码器同样要过定长预检，否则短 datum（目录/磁盘不一致、
+				// 坏页截断、旁路调用点）会喂给 decodeInt4 等裸按下标取值的函数而 panic。
+				if need, has := dynamicDecoderWidths[oid]; has && len(raw) < need {
+					return recordShortDatum(oid, raw)
+				}
 				return recordDefaultHit(oid, dec2(raw))
 			}
 		}
@@ -3467,9 +3923,21 @@ func recordDefaultHit(oid uint32, result string) string {
 	return result
 }
 
+// recordCorruptDatum：已确认 datum 结构损坏，强制登记 DefaultHit。不能依赖
+// 输出前缀判断，因为 bytea 等类型的合法输出本来就以 \x 开头。
+func recordCorruptDatum(oid uint32, raw []byte) string {
+	defaultHitMu.Lock()
+	defaultHitCounts[oid]++
+	defaultHitMu.Unlock()
+	return corruptDatumHex(raw)
+}
+
 // DefaultHitSummary：导出收尾汇总。无退化时返回空串。
 // 调用后清零（每轮导出独立统计，避免 --jobs 多轮叠加）。
-func DefaultHitSummary() string {
+func DefaultHitSummary() string  { return defaultHitSummary(true) }
+func DefaultHitSnapshot() string { return defaultHitSummary(false) }
+
+func defaultHitSummary(reset bool) string {
 	defaultHitMu.Lock()
 	defer defaultHitMu.Unlock()
 	if len(defaultHitCounts) == 0 {
@@ -3486,7 +3954,9 @@ func DefaultHitSummary() string {
 	for _, oid := range oids {
 		parts = append(parts, fmt.Sprintf("%d(×%d)", oid, defaultHitCounts[uint32(oid)]))
 	}
-	defaultHitCounts = map[uint32]int{}
+	if reset {
+		defaultHitCounts = map[uint32]int{}
+	}
 	return fmt.Sprintf("提示: 有 %d 个单元格的值无法按列类型解码，已按十六进制原文输出（\\x 前缀）。"+
 		"该类型可能未注册解码器，回灌会失败——请反馈并提供类型 oid: %s",
 		total, strings.Join(parts, ", "))
@@ -3571,10 +4041,28 @@ func ResetDomainDefaultUnresolved() {
 // minDecoderWidth 的取值不是估算：由 TestMinDecoderWidthMatchesTable 对每个
 // oid 实测（宽度-1 必 panic、宽度必不 panic）双向断言，新增定长解码器时
 // TestAllDecodersRejectShortInput 会直接失败，强制补表。
+// MinWidthOK：供绕过 DecodeValue、直接借用 Decoders 表的外部调用点（如 nodetree
+// 的分区边界字面量路径）复用同一定长预检。v1.3.0（五审项5a）：ntKbDateTimeLiteral
+// 直接调 dec(raw)，0 字节/短读 raw（NULL 或畸形 varlena）会越界 panic，
+// 整个导出进程被一个坏分区边界拖死；调用前先过本守卫，不达标按"不可还原"处理。
+func MinWidthOK(oid uint32, raw []byte) bool {
+	if need, has := minDecoderWidth[oid]; has && len(raw) < need {
+		return false
+	}
+	return true
+}
+
+// v1.4.1：导出封装，供 DDL 反解（nodetree.ntLiteral）等跨包复用数据解码实现。
+func DecodeJSON(B []byte) string     { return decodeJSON(B) }
+func DecodeJSONB(B []byte) string    { return decodeJSONB(B) }
+func DecodeInterval(B []byte) string { return decodeInterval(B) }
+func DecodeMoney(B []byte) string    { return decodeMoney(B) }
+
 var minDecoderWidth = map[uint32]int{
 	20:    8,  // int8
 	21:    2,  // int2
 	23:    4,  // int4
+	4659:  16, // 金仓 int16
 	26:    4,  // oid
 	27:    6,  // tid（block 4 + offset 2）
 	28:    4,  // xid
@@ -3613,7 +4101,10 @@ func recordShortDatum(oid uint32, raw []byte) string {
 }
 
 // ShortDatumSummary：导出收尾汇总。无异常时返回空串；调用后清零。
-func ShortDatumSummary() string {
+func ShortDatumSummary() string  { return shortDatumSummary(true) }
+func ShortDatumSnapshot() string { return shortDatumSummary(false) }
+
+func shortDatumSummary(reset bool) string {
 	shortDatumMu.Lock()
 	defer shortDatumMu.Unlock()
 	if len(shortDatumCounts) == 0 {
@@ -3628,10 +4119,16 @@ func ShortDatumSummary() string {
 	sort.Ints(oids)
 	parts := make([]string, 0, len(oids))
 	for _, oid := range oids {
+		w := minDecoderWidth[uint32(oid)]
+		if w == 0 {
+			w = dynamicDecoderWidths[uint32(oid)]
+		}
 		parts = append(parts, fmt.Sprintf("%d(×%d, 需%d字节)", oid,
-			shortDatumCounts[uint32(oid)], minDecoderWidth[uint32(oid)]))
+			shortDatumCounts[uint32(oid)], w))
 	}
-	shortDatumCounts = map[uint32]int{}
+	if reset {
+		shortDatumCounts = map[uint32]int{}
+	}
 	return fmt.Sprintf("警告: 有 %d 个单元格的原始字节长度不足其类型的定长宽度，已按十六进制原文输出（\\x 前缀）。"+
 		"通常意味着目录与数据文件不匹配（跨版本 catalog / 元数据被篡改）或数据页损坏，回灌会失败——请核对 oid: %s",
 		total, strings.Join(parts, ", "))
@@ -3661,11 +4158,15 @@ func RecordCharHighByte() {
 }
 
 // takeCharHighByteCount：内部用，取走计数（自清零）。
-func takeCharHighByteCount() int {
+func takeCharHighByteCount() int { return charHighByteCount(true) }
+
+func charHighByteCount(reset bool) int {
 	charHiMu.Lock()
 	defer charHiMu.Unlock()
 	n := charHiCount
-	charHiCount = 0
+	if reset {
+		charHiCount = 0
+	}
 	return n
 }
 
@@ -3676,9 +4177,12 @@ func takeCharHighByteCount() int {
 // 而该格式从未实现（args.go 只接受 sql/csv/text，照做直接 exit 1），
 // 「按 DDL 单独处理」也没有可执行落点。现改为两条真实可行的路径 + 手册指向，
 // 并把触发原因补全（原文案只提自定义下界/类型名，漏了结构不规则与解析失败）。
-func CharHighByteSummary() string {
-	n := takeCharHighByteCount()
-	deg := takeCharContainerDegradedCount()
+func CharHighByteSummary() string  { return charHighByteSummary(true) }
+func CharHighByteSnapshot() string { return charHighByteSummary(false) }
+
+func charHighByteSummary(reset bool) string {
+	n := charHighByteCount(reset)
+	deg := charContainerDegradedCount(reset)
 	if n == 0 && deg == 0 {
 		return ""
 	}
@@ -3767,6 +4271,8 @@ var Decoders = map[uint32]func([]byte) string{
 	// ---- 内置缺口类型：range / pg_lsn / txid_snapshot / reg* ----
 	3220: decodePgLsn,        // pg_lsn
 	2970: decodeTxidSnapshot, // txid_snapshot
+	5038: decodeTxidSnapshot, // pg_snapshot（PG13+，同 txid_snapshot 布局，v1.4.4 九审）
+	5069: decodeXid8,         // xid8（PG13+，8B FullTransactionId，v1.4.4 九审）
 	3615: decodeTsquery,      // tsquery
 	// v1.2.13 修复（P2）：reg* 系列的 OID 曾整表错位——旧版把 2206 标成
 	// regprocedure、2210 标成 regtype，而 PG17.6 实机

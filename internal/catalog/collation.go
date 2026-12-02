@@ -116,3 +116,17 @@ func CollationSQL(dbDir string, oid uint32, version int, isKB bool) string {
 	}
 	return " COLLATE " + engine.QuoteName(e.NS) + "." + engine.QuoteName(e.Name)
 }
+
+// collationQualifiedName（v1.4.0 六审 N4）：OID → 已限定的 `"ns"."name"`（默认排序
+// 规则返回空串）。供 ExportMetaJSON 把解析结果持久化进 meta.json，往返后不依赖
+// DbDir 目录查询（--catalog-json 单文件模式 DbDir 恒空）。
+func collationQualifiedName(dbDir string, oid uint32, version int) string {
+	if oid == 0 || oid == collDefaultOID {
+		return ""
+	}
+	e, ok := CollationEntriesCached(dbDir, version, IsKingbaseDatadir(dbDir))[oid]
+	if !ok || e.Name == "" || e.Name == "default" {
+		return ""
+	}
+	return engine.QuoteName(e.NS) + "." + engine.QuoteName(e.Name)
+}

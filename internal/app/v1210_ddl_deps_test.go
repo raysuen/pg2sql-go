@@ -211,8 +211,8 @@ func TestV1210CycleGuard(t *testing.T) {
 		92002: {OID: 92002, Name: "rb", Type: 'd', Base: 92001},
 	}
 	t.Cleanup(func() { datatype.DynamicTypeDefs = oldDefs })
-	got := ddlOf(engine.ColumnDef{Name: "v", TypeOID: 92001}) // 只要返回即通过
-	if !strings.Contains(got, "CREATE DOMAIN") {
-		t.Fatalf("环场景无输出:\n%s", got)
+	got := ddlOf(engine.ColumnDef{Name: "v", TypeOID: 92001})
+	if strings.Contains(got, "CREATE DOMAIN") || !strings.Contains(got, "自定义类型定义不完整") {
+		t.Fatalf("环场景必须失败关闭且不能输出半套类型 DDL:\n%s", got)
 	}
 }

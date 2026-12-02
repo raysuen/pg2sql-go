@@ -48,6 +48,16 @@ func TestClogSlotDecoding(t *testing.T) {
 		1:   ClogCommitted,
 		2:   ClogCommitted,
 	})
+	// 103 是子事务，pg_subtrans 中父事务为已提交的 100。
+	subDir := filepath.Join(dd, "pg_subtrans")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sub := make([]byte, clogSegBytes)
+	sub[103*4], sub[103*4+1], sub[103*4+2], sub[103*4+3] = 100, 0, 0, 0
+	if err := os.WriteFile(filepath.Join(subDir, "0000"), sub, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	c := NewClogReader(dd)
 	if !c.Available() {
 		t.Fatalf("CLOG 应可用，dir=%q", c.Dir())
@@ -60,7 +70,10 @@ func TestClogSlotDecoding(t *testing.T) {
 		want int
 	}{
 		{100, ClogCommitted}, {101, ClogAborted}, {102, ClogInProgress},
-		{103, ClogSubCommitted}, {0, ClogCommitted}, {1, ClogCommitted}, {2, ClogCommitted},
+		{103, ClogCommitted}, // 父事务 100 已提交
+		// v1.4.3（六审 B3）：xid 0 是 InvalidTransactionId，不是有效事务，
+		// Status 返回不可判（-1），与 PG TransactionIdDidCommit(Invalid)=false 对齐。
+		{0, -1}, {1, ClogCommitted}, {2, ClogCommitted},
 		{999, ClogInProgress}, // 段内该槽位未写过 → 0（IN_PROGRESS），不是 -1
 	}
 	for _, tc := range cases {

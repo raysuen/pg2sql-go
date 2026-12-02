@@ -783,11 +783,15 @@ func RecordCharContainerDegraded() {
 	charDegMu.Unlock()
 }
 
-func takeCharContainerDegradedCount() int {
+func takeCharContainerDegradedCount() int { return charContainerDegradedCount(true) }
+
+func charContainerDegradedCount(reset bool) int {
 	charDegMu.Lock()
 	defer charDegMu.Unlock()
 	n := charDegCount
-	charDegCount = 0
+	if reset {
+		charDegCount = 0
+	}
 	return n
 }
 
@@ -823,7 +827,9 @@ func RecordTypeChainUnresolved(oid uint32, reason string) {
 }
 
 // takeTypeChainUnresolved：取走并按 oid 升序返回（自清零）。
-func takeTypeChainUnresolved() []string {
+func takeTypeChainUnresolved() []string { return typeChainUnresolved(true) }
+
+func typeChainUnresolved(reset bool) []string {
 	chainUnresMu.Lock()
 	defer chainUnresMu.Unlock()
 	if len(chainUnres) == 0 {
@@ -842,14 +848,19 @@ func takeTypeChainUnresolved() []string {
 		}
 		out = append(out, fmt.Sprintf("%d(%s)", o, reason))
 	}
-	chainUnres = map[uint32]string{}
+	if reset {
+		chainUnres = map[uint32]string{}
+	}
 	return out
 }
 
 // TypeChainUnresolvedSummary：导出收尾汇总"类型链超限无法判定"告警；
 // 无此类类型时返回 ""。只提示可能漏改写，不改变任何输出内容。
-func TypeChainUnresolvedSummary() string {
-	list := takeTypeChainUnresolved()
+func TypeChainUnresolvedSummary() string  { return typeChainUnresolvedSummary(true) }
+func TypeChainUnresolvedSnapshot() string { return typeChainUnresolvedSummary(false) }
+
+func typeChainUnresolvedSummary(reset bool) string {
+	list := typeChainUnresolved(reset)
 	if len(list) == 0 {
 		return ""
 	}

@@ -123,6 +123,40 @@ func regQualIdentForce(nsp uint32, name string) string {
 	return regQuoteIdent(name)
 }
 
+// RegProcSQLName：DDL 用的函数名（regproc OID 反查，强制 schema 限定）。
+// 供 CREATE TYPE AS RANGE 的 SUBTYPE_DIFF / CANONICAL 子句渲染（v1.4.4 十审 P2）。
+// 反查表缺失或无名时返回 false，调用方据此省略该可选子句。
+func RegProcSQLName(oid uint32) (string, bool) {
+	if regProcInfos == nil {
+		return "", false
+	}
+	e, ok := regProcInfos[oid]
+	if !ok || e.Name == "" {
+		return "", false
+	}
+	return regQualIdentForce(e.Nsp, e.Name), true
+}
+
+// RegCollSQLName：DDL 用的排序规则名（regcollation OID 反查，强制 schema 限定）。
+// 供 CREATE TYPE AS RANGE 的 COLLATION 子句渲染。
+func RegCollSQLName(oid uint32) (string, bool) {
+	if regCollInfos == nil {
+		return "", false
+	}
+	e, ok := regCollInfos[oid]
+	if !ok || e.Name == "" {
+		return "", false
+	}
+	return regQualIdentForce(e.Nsp, e.Name), true
+}
+
+// RangeOIDForMultirange：multirange OID → 对应标量 range OID（0=未知）。
+// DDL 闭包据此把 multirange 列归约到其 range（CREATE TYPE AS RANGE 会自动
+// 生成 multirange，无需单独发射）。
+func RangeOIDForMultirange(moid uint32) uint32 {
+	return multiRangeRanges[moid]
+}
+
 // regOperNameText：regoperator 的算符名输出（可见 → 裸名；不可见 → nsp.name）。
 //
 // v1.2.20：**regoper 与 regoperator 的限定规则不同**，实测 PG 17.6：
@@ -163,15 +197,8 @@ func regOperNameTextForce(nsp uint32, name string) string {
 // 可见 → quote_identifier（实测 'C' 输出为带引号的 "C"，大写名必须可回灌）；
 // 不可见 → quote_qualified_identifier。
 func regCollNameText(nsp uint32, name string) string {
-	if regNspVisible(nsp) {
-		return regQuoteIdent(name)
-	}
-	if nsp != 0 && regNamespaceNames != nil {
-		if n, ok := regNamespaceNames[nsp]; ok && n != "" {
-			return regQuoteIdent(n) + "." + regQuoteIdent(name)
-		}
-	}
-	return regQuoteIdent(name)
+	// v1.4.2（审计冗余）：与 regQualIdent 函数体完全相同，直接转调。
+	return regQualIdent(nsp, name)
 }
 
 // regArgTypeName：proargtypes 元素 → 参数类型文本（format_type_be 语义）。

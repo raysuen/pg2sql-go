@@ -12,6 +12,16 @@
 // 再按本文件格式落盘（保持字典序）。
 package datatype
 
+import "strings"
+
+// QuotePGIdent 按 PostgreSQL quote_identifier 规则引用普通标识符。
+func QuotePGIdent(name string) string {
+	if regValidIdent(name) && !regKeywordMustQuote[name] {
+		return name
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
 // regKeywordMustQuote：需要加双引号的 SQL 关键字集合（全小写，字典序）。
 var regKeywordMustQuote = map[string]bool{
 	"all":               true,

@@ -8,6 +8,7 @@ package paid
 import (
 	"errors"
 	"pg2sql/internal/config"
+	"pg2sql/internal/datatype"
 	"pg2sql/internal/engine"
 	"pg2sql/internal/logx"
 )
@@ -29,6 +30,17 @@ func BuildPaidDecryptors(o *config.Options, tm *engine.TableMeta, dbDir string, 
 	return nil, nil
 }
 
+// BuildPaidDecryptorsChecked：与加密构建保持 API 对齐；免费版无解密器。
+func BuildPaidDecryptorsChecked(o *config.Options, tm *engine.TableMeta, dbDir string, tablePath ...string) (engine.PageDecryptor, engine.PageDecryptor, error) {
+	return nil, nil, nil
+}
+
+// BuildPaidDecryptorsForExport：免费版恒 nil，且不存在“关系密钥缺失”问题。
+func BuildPaidDecryptorsForExport(o *config.Options, tm *engine.TableMeta, dbDir string, tablePath ...string) (engine.PageDecryptor, engine.PageDecryptor, bool) {
+	mainDec, toastDec, _ := BuildPaidDecryptorsChecked(o, tm, dbDir, tablePath...)
+	return mainDec, toastDec, false
+}
+
 // PaidHelpText：免费版帮助不显示付费参数。
 func PaidHelpText() string { return "" }
 
@@ -38,5 +50,14 @@ func PaidVersionSuffix() string { return "" }
 // ErrKeyUnverified：免费版占位（永不会返回，仅为与 tde 构建保持同一 API 面）。
 var ErrKeyUnverified = errors.New("密钥校验未取得证据")
 
+// ErrKeyMismatch：免费版占位，仅为与加密构建保持同一 API 面。
+var ErrKeyMismatch = errors.New("密钥与数据页不匹配")
+
 // VerifyDecryptorKey：免费版无解密器（恒 nil），密钥校验直接放行。
-func VerifyDecryptorKey(dec engine.PageDecryptor, path string, ps int, ncols int) error { return nil }
+func VerifyDecryptorKey(dec engine.PageDecryptor, path string, ps int, ncols int, layouts ...[]datatype.ColLen) error {
+	return nil
+}
+
+func VerifyDecryptorKeyWithLayout(dec engine.PageDecryptor, path string, ps int, ncols int, layout []datatype.ColLen) error {
+	return nil
+}

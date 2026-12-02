@@ -52,7 +52,7 @@ func TestV1061ProcTypeNameArray(t *testing.T) {
 
 // TestV1061ParseCharArray —— P2-9：proargmodes（char[]）元素宽度 1 字节。
 func TestV1061ParseCharArray(t *testing.T) {
-	// 头部 20B：ndim=1, dataoffset=20, elemtype=18(char), dim1=3, lbound=1
+	// 头部 20B：ndim=1, dataoffset=0（无 NULL 位图）, elemtype=18(char), dim1=3, lbound=1
 	hdr := make([]byte, 20)
 	put32 := func(off, v int) {
 		hdr[off] = byte(v)
@@ -61,7 +61,7 @@ func TestV1061ParseCharArray(t *testing.T) {
 		hdr[off+3] = byte(v >> 24)
 	}
 	put32(0, 1)
-	put32(4, 20)
+	put32(4, 0)
 	put32(8, 18)
 	put32(12, 3)
 	put32(16, 1)
