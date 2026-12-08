@@ -21,6 +21,9 @@ func t54Put16(b []byte, off int, v int) {
 // t54Tuple：构造一个元组头自洽的元组（natts 列，payload 为列数据）
 func t54Tuple(natts int, payload []byte) []byte {
 	b := make([]byte, 24+len(payload))
+	// v1.4.3（六审 B3）：合成元组必须带合法 xmin——0=InvalidTransactionId
+	// 会被 TupleSane 拒绝（真实 heap 不存在该值）；2=FrozenTransactionId。
+	b[0] = 2
 	b[18] = byte(natts & 0xFF) // infomask2 低 8 位（natts）
 	b[19] = byte(natts >> 8)
 	b[22] = 24 // t_hoff：无空值位图时 (23+7)&^7 = 24

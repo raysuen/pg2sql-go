@@ -144,10 +144,44 @@ const (
 	TOAST_COMPRESS_METHOD_LZ4  = 1
 )
 
+// PGLZ 每个匹配最多用 2 字节产生 273 字节；LZ4 长度扩展每个字节最多产生 255 字节。
+func decompressionCapacity(compressedLen, expectedSize int, method uint32) (int, bool) {
+	if expectedSize < 0 || compressedLen < 0 {
+		return 0, false
+	}
+	factor := 0
+	switch method {
+	case TOAST_COMPRESS_METHOD_PGLZ:
+		factor = 137
+	case TOAST_COMPRESS_METHOD_LZ4:
+		factor = 256
+	default:
+		return 0, false
+	}
+	if compressedLen == 0 {
+		return 0, expectedSize == 0
+	}
+	if compressedLen > (int(^uint(0)>>1)-1)/factor {
+		return 0, false
+	}
+	limit := compressedLen*factor + 1
+	if expectedSize > limit {
+		return 0, false
+	}
+	if expectedSize < limit {
+		limit = expectedSize
+	}
+	return limit, true
+}
+
 // pglzDecompress：PGLZ 解压（PG pg_lzcompress.c pglz_decompress 忠实移植）
 // 控制字节 8 个 tag 位 LSB-first；1=匹配(2B)，0=字面(1B)
 func pglzDecompress(data []byte, expectedSize int) []byte {
-	out := make([]byte, 0, expectedSize)
+	capacity, ok := decompressionCapacity(len(data), expectedSize, TOAST_COMPRESS_METHOD_PGLZ)
+	if !ok {
+		return nil
+	}
+	out := make([]byte, 0, capacity)
 	sp := 0
 	n := len(data)
 	for sp < n && len(out) < expectedSize {
@@ -199,18 +233,32 @@ func pglzDecompress(data []byte, expectedSize int) []byte {
 	if len(out) != expectedSize {
 		return nil
 	}
+	// v1.4.3（六审 A-P2）：对齐 PG pglz_decompress(check_complete=true)——
+	// 输入必须恰好消费完（sp == srcend）。旧实现输出达到期望长度即退出，
+	// 尾随的损坏/覆写字节被静默忽略：恰好长度匹配的坏流会被当作完好数据
+	// 接受（错值、无告警），而 PG 会报 "compressed data is corrupt"。
+	if sp != n {
+		return nil
+	}
 	return out
 }
 
 // lz4BlockDecompress：LZ4 block 格式解压
 func lz4BlockDecompress(data []byte, expectedSize int) []byte {
-	out := make([]byte, 0, expectedSize)
+	capacity, ok := decompressionCapacity(len(data), expectedSize, TOAST_COMPRESS_METHOD_LZ4)
+	if !ok {
+		return nil
+	}
+	out := make([]byte, 0, capacity)
 	sp := 0
 	n := len(data)
 	for sp < n {
 		token := data[sp]
 		sp++
 		litLen := int(token >> 4)
+		if litLen > expectedSize-len(out) {
+			return nil
+		}
 		if litLen == 15 {
 			for {
 				if sp >= n {
@@ -218,13 +266,17 @@ func lz4BlockDecompress(data []byte, expectedSize int) []byte {
 				}
 				B := data[sp]
 				sp++
+				// 累加前按剩余输出限额检查，避免溢出及超限 append。
+				if int(B) > expectedSize-len(out)-litLen {
+					return nil
+				}
 				litLen += int(B)
 				if B != 255 {
 					break
 				}
 			}
 		}
-		if sp+litLen > n {
+		if litLen > expectedSize-len(out) || litLen > n-sp {
 			return nil
 		}
 		out = append(out, data[sp:sp+litLen]...)
@@ -241,6 +293,9 @@ func lz4BlockDecompress(data []byte, expectedSize int) []byte {
 			return nil
 		}
 		matchLen := int(token&0x0F) + 4
+		if matchLen > expectedSize-len(out) {
+			return nil
+		}
 		if token&0x0F == 15 {
 			for {
 				if sp >= n {
@@ -248,13 +303,16 @@ func lz4BlockDecompress(data []byte, expectedSize int) []byte {
 				}
 				B := data[sp]
 				sp++
+				if int(B) > expectedSize-len(out)-matchLen {
+					return nil
+				}
 				matchLen += int(B)
 				if B != 255 {
 					break
 				}
 			}
 		}
-		if len(out) < offset {
+		if matchLen > expectedSize-len(out) || len(out) < offset {
 			return nil
 		}
 		src := len(out) - offset
@@ -294,7 +352,10 @@ func ToastDecompress(Payload []byte, expectedSize int, method uint32) []byte {
 func RebuildVarlena(Payload []byte) []byte {
 	total := 4 + len(Payload)
 	if total < 128 {
-		return append([]byte{byte((total << 1) | 1)}, Payload...)
+		// 短头 VARSIZE 包含 1B 头本身，不能沿用 4B 头的 total（4+payload）。
+		// 旧实现写入 (4+len)<<1|1，重建后声明长度超过实际 datum，严格校验会
+		// 正确拒绝，但正常 TOAST 值也会被降级；这里按真实短头总长构造。
+		return append([]byte{byte((len(Payload)+1)<<1) | 1}, Payload...)
 	}
 	head := make([]byte, 4)
 	binary.LittleEndian.PutUint32(head, uint32(total<<2))

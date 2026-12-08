@@ -47,7 +47,10 @@ func ParseArgs(args []string) *config.Options {
 		case "--datadir":
 			o.Datadir = next()
 		case "--db-oid":
-			o.DBOID = atoi(next())
+			o.DBOID = boundedInt("--db-oid", next(), 1, int(^uint(0)>>1))
+			if uint64(o.DBOID) > 4294967295 {
+				logx.ErrorExit("--db-oid 必须在 1 到 4294967295 之间")
+			}
 		case "--table-name":
 			o.TableName = next()
 		case "--ddl":
@@ -98,7 +101,7 @@ func ParseArgs(args []string) *config.Options {
 		case "--output", "-o":
 			o.Output = next()
 		case "--limit":
-			o.Limit = atoi(next())
+			o.Limit = boundedInt("--limit", next(), 0, int(^uint(0)>>1))
 		case "--fields":
 			o.Fields = next()
 		case "--header":
@@ -112,13 +115,16 @@ func ParseArgs(args []string) *config.Options {
 		case "--toast":
 			o.Toast = next()
 		case "--page-size":
-			o.PageSize = atoi(next())
+			o.PageSize = boundedInt("--page-size", next(), 1024, 32768)
+			if o.PageSize&(o.PageSize-1) != 0 {
+				logx.ErrorExit("--page-size 必须是 1024 到 32768 之间的 2 的幂")
+			}
 		case "--parallel":
-			o.Parallel = atoi(next())
+			o.Parallel = boundedInt("--parallel", next(), 1, 1024)
 		case "--batch-rows":
-			o.BatchRows = atoi(next())
+			o.BatchRows = boundedInt("--batch-rows", next(), 1, 1000000)
 		case "--jobs":
-			o.Jobs = atoi(next())
+			o.Jobs = boundedInt("--jobs", next(), 1, 1024)
 		case "--report":
 			o.Report = true
 		case "--report-file":
@@ -250,6 +256,35 @@ func ParseArgs(args []string) *config.Options {
 	if o.DDL && !o.SQL && !o.Data && (o.Deleted || o.OnlyDeleted) {
 		logx.ErrorExit("--ddl 与 --deleted/--only-deleted 同时使用时必须搭配数据格式（如 --sql/--csv/--text）：DDL 写 .ddl 文件，删除行写数据文件；纯 --ddl 无删除行语义，请用 --sql --deleted")
 	}
+	// v1.2.30：删除行标记（"-- DELETED ctid" 注释）只有 SQL 格式能承载——text 是
+	// 制表符分隔的数据行、csv 是逗号分隔的数据行、data 是二进制 COPY，都没有行级
+	// 注释通道，删除行将不带任何标记混入产物。此前完全静默（stderr 无提示、文档
+	// 未声明），现场容易把含死行的产物直接回灌。此处非拦截，仅给提示。
+	// v1.3.0（五审项3）+ v1.4.1 修复：提示判据用上方已求值的 fmtIsSql（是否为
+	// SQL 产物），不能用 !o.SQL——o.SQL 要到本函数末尾才归一化，默认模式此时
+	// 仍为 false，会导致默认 SQL 模式（产物本就是带标记的 INSERT）误打本提示。
+	// fmtIsSql 不依赖归一化：默认模式与显式 --sql 均为 true，仅 --data/--text/csv 为 false。
+	if (o.Deleted || o.OnlyDeleted) && !fmtIsSql {
+		logx.Logf("提示: --deleted/--only-deleted 的删除行标记（-- DELETED ctid 注释）仅 SQL 格式输出；当前数据格式的删除行不带任何标记混入产物，回灌/对账前请结合行数与 report.json 甄别")
+	}
+	// v1.3.0（五审项1+3）：默认模式（未给任何格式旗标）的产物本来就是 SQL INSERT
+	//（export.go sqlDataOut 判据 `o.SQL || !o.DDL`），但 o.SQL 恒 false，引发两类问题：
+	//  ① run.go 分区父表展开分支（要求 o.SQL||o.Data||... 之一）在默认模式不进入，
+	//     多叶子分区父表静默产出空壳文件（实测 68B）；纯 --deleted/--only-deleted 同样丢展开。
+	//  ② 上方删除行标记提示（判据 !o.SQL）在默认 SQL 模式误报。
+	// 解析尾把「确为 SQL 产物的默认模式」归一化为 o.SQL=true，下游全部对齐显式 --sql；
+	// 纯 --ddl（export.go fileType=ddl 专属分支）与 --count（run.go 多叶子逐叶统计分支）
+	// 依赖 o.SQL=false 走专属路径，归一化显式排除。
+	if !o.Data && !o.TextFormat && !o.DDL && !o.Count {
+		o.SQL = true
+	}
+	// v1.4.3（六审 C3）：--count 产物是行数统计文本，没有可导入的数据步骤。
+	// 批量模式下 makeImportAllScript 的格式分派只认 ddl/txt/csv/sql，count 条目
+	// 全落空 → 生成 exit 1 的失败桩 import_all.sh；单表模式下 makeImportScript
+	// 会把它当成 SQL 文件执行（psql 对行数文本报语法错误）。解析期直接互斥。
+	if o.Count && o.ImportScript != "" && o.ImportScript != "none" {
+		logx.ErrorExit("--count 与 --import-script 不能同时使用：行数统计没有可导入的数据步骤")
+	}
 	return o
 }
 
@@ -264,10 +299,14 @@ func NormalizeDelimiter(s string) string {
 	case `\t`, "tab", "TAB":
 		return "\t"
 	case `\n`:
-		return "\n"
+		logx.ErrorExit("--delimiter 不能是换行或回车")
+		return ""
+	case `\r`, "\n", "\r":
+		logx.ErrorExit("--delimiter 不能是换行或回车")
+		return ""
 	}
-	if len([]rune(s)) > 1 {
-		logx.ErrorExit("--delimiter 只支持单字符（制表符写 --delimiter '\\t'）: " + s)
+	if len(s) != 1 {
+		logx.ErrorExit("--delimiter 只支持单字节字符（制表符写 --delimiter '\\t'）: " + s)
 	}
 	return s
 }
@@ -285,10 +324,11 @@ func SetPositional(o *config.Options, a string) error {
 	return nil
 }
 
-func atoi(s string) int {
+func boundedInt(flag, s string, min, max int) int {
 	v, err := strconv.Atoi(s)
-	if err != nil {
-		logx.ErrorExit("数值参数错误: " + s)
+	if err != nil || v < min || v > max {
+		logx.ErrorExit(fmt.Sprintf("%s 必须是 %d 到 %d 之间的整数: %s", flag, min, max, s))
+		return 0
 	}
 	return v
 }

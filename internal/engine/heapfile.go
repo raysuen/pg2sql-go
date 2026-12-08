@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -68,8 +69,8 @@ var knownPageSizes = []uint16{8192, 16384, 32768}
 // io.ReadFull 只在真正的 EOF 返回 io.EOF，短读返回 ErrUnexpectedEOF 并告警。
 func readFullPage(f *os.File, buf []byte) (int, error) {
 	n, err := io.ReadFull(f, buf)
-	if err == io.ErrUnexpectedEOF {
-		logx.Logf("警告: 短读（期望 %d 字节，实读 %d）—— 文件被截断或位于短读文件系统，该页及后续页未导出", len(buf), n)
+	if err == io.ErrUnexpectedEOF && n > 0 && !ZeroPage(buf[:n]) {
+		logx.Logf("警告: 短读（期望 %d 字节，实读 %d）—— 检测到非零残页，未将该页当完整页扫描", len(buf), n)
 	}
 	return n, err
 }
@@ -244,6 +245,21 @@ func (t *HeapTuple) headerConsistent() bool {
 	return expected == t.THoff
 }
 
+// admissionSane 是标准 ItemId 扫描的最小元组准入检查。expected 为目录中的属性
+// 数（含虚拟生成列）；小于目录列数保留 ALTER/DROP 旧布局的兼容性，
+// 但超过目录或目录非零时的零属性元组必须拒绝。
+func (t *HeapTuple) admissionSane(expected int) bool {
+	if t == nil || t.THoff > len(t.Raw) {
+		return false
+	}
+	if expected < 0 {
+		return TupleSane(t.Raw, -1)
+	}
+	// TupleSane 保留既有实现的 t_hoff 尾部对齐容差；目录已知时再收紧 natts
+	// 上界，避免错误列数混入，同时允许 ALTER 前的较短物理布局。
+	return t.NAttrs <= expected && TupleSane(t.Raw, expected)
+}
+
 // ---------- v1.2.0：可见性判定的 CLOG 兜底 ----------
 
 // hintXminKnown：xmin 的 hint bit 是否已给出确定结论（COMMITTED 或 INVALID）
@@ -255,29 +271,31 @@ func (t *HeapTuple) hintXminKnown() bool {
 	return im&(HEAP_XMIN_INVALID|HEAP_XMIN_COMMITTED) != 0
 }
 
-// hintXmaxKnown：xmax 的 hint bit 是否已给出确定结论
+// hintXmaxKnown：xmax 的 hint bit 是否已给出确定结论。
+//
+// HEAP_XMAX_IS_MULTI 只说明 xmax 是 multixact，不能单独证明行已删除：成员可能全是锁，
+// 也可能包含已回滚的 updater。只有 LOCK_ONLY（纯锁）或其它确定性 hint 才能在这里
+// 定局；其余 multixact 必须解析 pg_multixact/sys_multixact，解析失败时按不确定处理。
 func (t *HeapTuple) hintXmaxKnown() bool {
 	im := t.TInfomask
 	if t.TXmax == 0 {
 		return true
 	}
-	if im&(HEAP_XMAX_INVALID|HEAP_XMAX_COMMITTED|HEAP_XMAX_LOCK_ONLY) != 0 {
+	if im&(HEAP_XMAX_INVALID|HEAP_XMAX_LOCK_ONLY) != 0 {
 		return true
 	}
-	// multixact：离线无法解析 pg_multixact 成员，但 hint 位在加锁时已物化，
-	// 结论确定：LOCK_ONLY 置位 → 纯锁判活；未置 → 必含 updater 判删
-	// （v1.2.29：NoKeyUpdate 不置 KEYS_UPDATED，此前按 KEYS_UPDATED 分流的
-	// else 分支会误判活行，已废弃）
+	// IS_MULTI 的成员可能包含已回滚 updater 或纯锁成员；即使同时残留
+	// XMAX_COMMITTED，也不能代替 multixact 成员解析。保持与 judgeXmax 的
+	// 不确定性披露一致，避免 HintMissing 漏报。
 	if im&HEAP_XMAX_IS_MULTI != 0 {
-		return true
+		return false
 	}
-	return false
+	return im&HEAP_XMAX_COMMITTED != 0
 }
 
-// HintMissing：该元组的可见性判定是否依赖了「缺失的 hint bit」。
-//
-// v1.2.0 自检用：hint 缺失意味着结论来自启发式（xmax!=0 即判删），
-// 在崩溃恢复/物理拷贝场景可能不准。统计占比超阈值时提示用户加 --clog。
+// HintMissing：该元组的可见性判定是否依赖了「缺失的 hint bit」或未能解析的
+// multixact 成员。hint 缺失意味着结论来自启发式/CLOG 复核，在崩溃恢复或物理
+// 拷贝场景可能不准；统计占比超阈值时提示用户加 --clog。
 func (t *HeapTuple) HintMissing() bool {
 	return !t.hintXminKnown() || !t.hintXmaxKnown()
 }
@@ -334,20 +352,45 @@ func (t *HeapTuple) judgeXmax(c *ClogReader) xmaxVerdict {
 		return xmaxAlive
 	}
 	// v1.0.56 修复（P1-G1）；v1.2.28 修正位域（审计 #1）；v1.2.29 再修正（审计残留
-	// P1）：PG 的 GetMultiXactIdHintBits（heapam.c:7591）对 NoKeyUpdate 成员只置
+	// P1）：PG 的 GetMultiXActIdHintBits（heapam.c:7591）对 NoKeyUpdate 成员只置
 	// has_update（清除 LOCK_ONLY），不置 KEYS_UPDATED（仅 Update/ForUpdate 才置）；
-	// 纯锁 multi 才置 LOCK_ONLY。且 multixact 的 hint 位在加锁时经 heap_lock_tuple
-	// 立即物化（不依赖惰性 hint），因此「IS_MULTI 置位且 LOCK_ONLY 未置」必然含
-	// updater 成员——上方 LOCK_ONLY 检查未拦下、能走到本分支的 multi 一律按已删
-	// 处理（旧版本不可见）。触发场景：行被 FK 检查的 FOR KEY SHARE 锁住期间另一
-	// 事务 UPDATE 非键列 → 旧版本 xmax 为含 NoKeyUpdate 的 multixact，此前被当
-	// 活行导出（回灌主键冲突），--only-deleted 也漏。v1.2.28 的 KEYS_UPDATED 分支
-	// 因此成为死代码，一并移除。
-	// 启发式残余风险：updater 未提交即宕机且 hint 未物化（INVALID 未置）时，离线
-	// 无法判其结局，按删处理可能丢活行候选——与 KEYS_UPDATED 分支同类取舍；彻底
-	// 方案需解析 pg_multixact/offsets|members 逐成员查 CLOG（后续版本）。
+	// 纯锁 multi 才置 LOCK_ONLY。由此可知「IS_MULTI 置位且 LOCK_ONLY 未置」通常含
+	// updater，但 updater 可能已回滚，IS_MULTI 本身并不能证明行已删除。必须解析
+	// multixact 成员并查 CLOG；解析失败时只能返回不确定，不能确定判删。
+	// v1.3.0（五审项4）彻底方案：解析 pg_multixact/sys_multixact 的 offsets+members
+	// 找到 updater 成员（status > ForUpdate，见 multixact.go 布局说明），再查其
+	// CLOG 状态定局——与 heapam_visibility.c HeapTupleSatisfiesMVCC 的 multi 分支
+	// （PG12 源码 1085-1112 行）逐条对齐：
+	//	纯锁（无 updater）        → xmaxAlive
+	//	updater 已提交            → xmaxDeleted
+	//	updater 已回滚            → xmaxAlive
+	//	updater IN_PROGRESS/不可判 → xmaxUncertain（主导出按活、审计按死行候选，
+	//	                             与既有 uncertain 语义一致）
+	// v1.4.2 修复（审计 P1-6）：multixact 目录/段文件缺失或 offsets 不完整时
+	// 成员不可解析，无法判断 updater 是否提交/回滚。旧实现直接 return xmaxDeleted
+	// 并包装成 certain=true，默认导出会静默过滤该元组（原行可能仍可见）。
+	// 现改为 xmaxUncertain：主导出按活行保留、审计模式列为候选，并在报告中披露。
 	if t.TInfomask&HEAP_XMAX_IS_MULTI != 0 {
-		return xmaxDeleted
+		if c != nil && c.Available() && c.MX() != nil && c.MX().Available() {
+			if updXid, found, det := c.MX().UpdateXid(t.TXmax); det {
+				if !found {
+					return xmaxAlive // 纯锁 multi：行可见
+				}
+				switch c.Status(updXid) {
+				case ClogCommitted, ClogSubCommitted:
+					atomic.AddInt64(&c.MX().UpdCommitted, 1)
+					return xmaxDeleted
+				case ClogAborted:
+					atomic.AddInt64(&c.MX().UpdAborted, 1)
+					return xmaxAlive
+				default:
+					atomic.AddInt64(&c.MX().UpdUnknown, 1)
+					return xmaxUncertain
+				}
+			}
+		}
+		// v1.4.2（审计 P1-6）：不可解析 → 不确定，不得声称"确定删除"。
+		return xmaxUncertain
 	}
 	if t.TInfomask&HEAP_XMAX_COMMITTED != 0 {
 		return xmaxDeleted
@@ -375,6 +418,15 @@ func (t *HeapTuple) judgeXmax(c *ClogReader) xmaxVerdict {
 func (t *HeapTuple) IsDeletedCLog(c *ClogReader) (deleted bool, certain bool) {
 	if t.isInsertAborted() {
 		return false, true
+	}
+	// v1.4.6（十二审 P1-1）：与 IsLiveCLog 同款 CLOG xmin 复核。插入事务已回滚的
+	// 元组物理上不存在，但 xmax hint 缺失时 judgeXmax 返回 uncertain，本函数按
+	// 「疑似已删」返回 (true,false)，buildRow 的「非活且非删」回滚残留跳过分支
+	// 不会命中——幽灵行（插入已回滚）会被当成疑似删除行导出。先复核 xmin。
+	if c != nil && c.Available() && !t.hintXminKnown() {
+		if alive, ok := t.clogXminAlive(c); ok && !alive {
+			return false, true
+		}
 	}
 	switch t.judgeXmax(c) {
 	case xmaxDeleted:
@@ -469,7 +521,15 @@ type ColumnDef struct {
 	// attcollation（排序规则 OID；0/默认 OID=不输出 COLLATE）
 	Identity  string
 	Collation uint32
-	TXmin     uint32
+	// v1.4.0（六审 N4）：已解析的排序规则限定名（`"ns"."name"`）。正常路径留空
+	//（走 CollationOID→CollationSQL 目录查询）；--catalog-json 往返时 DbDir 为空、
+	// 目录不可查，靠 meta.json 持久化的该字段保真 COLLATE。
+	CollationName string
+	// Missing：PG11+ 快速默认值（pg_attribute.attmissingval 解出的元素 datum）。
+	// `ADD COLUMN ... DEFAULT` 后旧行 natts 小于目录列数，该列在旧行中的值恒为
+	// Missing（配合 NOT NULL 也不违规）；nil=无（金仓或未用过该机制）。
+	Missing []byte
+	TXmin   uint32
 }
 
 type TableMeta struct {
@@ -514,6 +574,12 @@ type TableMeta struct {
 	// 与实测行数/页数对照，用于发现"静默少导"（-1=从未分析）。
 	RelTuples float32
 	RelPages  int32
+	// RelNatts：pg_class.relnatts（表当前最大有效 attnum）。>0 表示 catalog 已按
+	// 权威 relnatts 过滤幽灵列（见 catalog.ScanDynamic）；此时 export 不得再按数据行
+	// 最大 natts 截断——ADD COLUMN 可空尾列（无默认、旧行不重写）的行内 natts 天然
+	// 小于目录列数，按行截断会误删真实列（v1.4.4 八审 P1·Docker 实库）。
+	// 0=未取到 relnatts（金仓 sys_class 读取失败等），export 保留数据行截断兜底。
+	RelNatts int
 	// v1.0.53：pg_class.relisshared —— 共享目录（pg_database/pg_authid 等）数据文件在
 	// <PGDATA>/global/ 而非 base/<dboid>/，按库批量导出无法定位，需单独标注跳过。
 	Shared bool
@@ -534,19 +600,27 @@ var varlenaTypes = map[uint32]bool{
 	3361: true, 3402: true, 5017: true,
 }
 
-// MaxRowNatts：扫描数据文件所有行头，返回最大行内列数（金仓低位/PG 高位）。
+// MaxRowNatts：兼容旧调用，返回最大行内列数；无法可靠确定时返回 0（不截断）。
 // 用于幽灵列截断：金仓 ALTER 残留 att 行（attnum 超出数据行实际列数）时，
 // 行内列数 < catalog 列数，按行内最大列数截断列集，避免位图/值区错位丢行。
 func MaxRowNatts(path string, pageSize int, isKB bool) int {
+	n, _ := MaxRowNattsChecked(path, pageSize, isKB, nil)
+	return n
+}
+
+// MaxRowNattsChecked 在读取行头前解密页面，返回 (最大行内列数, 是否可靠)。
+// 调用方应先用 decryptor 构造并初始化 RowIter/解密器，再把 decryptor 传入；
+// 解密失败、读失败、疑为密文却无解密器或未找到有效行时 ok=false，禁止截列。
+func MaxRowNattsChecked(path string, pageSize int, isKB bool, decryptor PageDecryptor) (int, bool) {
 	ps := pageSize
 	if ps == 0 {
 		ps = ProbePageSize(path)
 	}
-	if ps == 0 {
-		return 0
+	if ps <= 0 {
+		return 0, false
 	}
 	buf := make([]byte, ps)
-	maxn := 0
+	maxn, found := 0, false
 	for _, seg := range SegFiles(path) {
 		f, err := os.Open(seg)
 		if err != nil {
@@ -560,11 +634,25 @@ func MaxRowNatts(path string, pageSize int, isKB bool) int {
 		total := int(fi.Size())
 		for off := 0; off+ps <= total; off += ps {
 			if _, err := f.ReadAt(buf, int64(off)); err != nil {
-				break
+				f.Close()
+				return 0, false
 			}
-			lay := TryStandardLayout(buf, ps)
+			page := buf
+			if decryptor != nil {
+				plain, derr := decryptor.DecryptPage(buf)
+				if derr != nil || len(plain) != ps {
+					f.Close()
+					return 0, false
+				}
+				page = plain
+			} else if suspectCipherPage(buf) {
+				// 密文头不能用来推断 natts；返回不可靠而不是按随机值截列。
+				f.Close()
+				return 0, false
+			}
+			lay := TryStandardLayout(page, ps)
 			if lay == nil {
-				lay = TryAutoLayout(buf, ps)
+				lay = TryAutoLayout(page, ps)
 			}
 			if lay == nil {
 				continue
@@ -572,19 +660,19 @@ func MaxRowNatts(path string, pageSize int, isKB bool) int {
 			lower := int(lay.Lower)
 			itemEnd := int(lay.HeaderEnd)
 			for i := 0; itemEnd+4*i+4 <= lower; i++ {
-				rawID := uint32(datatype.U16(buf, itemEnd+4*i)) | uint32(datatype.U16(buf, itemEnd+4*i+2))<<16
+				rawID := uint32(datatype.U16(page, itemEnd+4*i)) | uint32(datatype.U16(page, itemEnd+4*i+2))<<16
 				o := int(rawID & 0x7FFF)
 				flags := (rawID >> 15) & 0x03
 				ln := int((rawID >> 17) & 0x7FFF)
 				if flags != 1 || o >= ps || ln > ps || o+ln > ps || ln < HEAP_TUPLE_HEADER_SIZE {
 					continue
 				}
-				td := buf[o : o+ln]
-				i2 := datatype.U16(td, 18)
-				// 行内列数取 t_infomask2 低 11 位（PG HeapTupleHeaderGetNatts = i2 & 0x07FF，
-				// 高 5 位为 KEYS_UPDATED/HOT_UPDATED/ONLY_TUPLE/IS_PARTITION/CANT_RECORD 标志位，
-				// 误读高 11 位会把标志值当成列数导致幽灵列截断误伤正常表；金仓同布局，统一取低位）。
-				natts := int(i2 & 0x7FF)
+				td := page[o : o+ln]
+				natts := int(datatype.U16(td, 18) & 0x7FF)
+				if natts > 1600 || (natts == 0 && !zeroAttrTupleSane(td)) {
+					continue
+				}
+				found = true
 				if natts > maxn {
 					maxn = natts
 				}
@@ -592,7 +680,7 @@ func MaxRowNatts(path string, pageSize int, isKB bool) int {
 		}
 		f.Close()
 	}
-	return maxn
+	return maxn, found
 }
 
 func buildColLengths(tm *TableMeta) []datatype.ColLen {
@@ -608,6 +696,21 @@ func buildColLengths(tm *TableMeta) []datatype.ColLen {
 		res = append(res, datatype.ColLen{AttLen: attlen, IsVarlena: isVar, AttAlign: col.AttAlign, Virtual: col.AttGenerated == "v"})
 	}
 	return res
+}
+
+// physicalNatts 返回 t_infomask2 中应出现的属性数。虚拟生成列仍占 natts 与
+// NULL 位图槽位，只是不消费数据区字节；DROPPED 列也保留物理槽位。
+func physicalNatts(tm *TableMeta) int {
+	if tm == nil {
+		return -1
+	}
+	n := len(tm.Columns)
+	for _, col := range tm.Columns {
+		if col.AttNum > n {
+			n = col.AttNum
+		}
+	}
+	return n
 }
 
 func calculateTupleSize(t *HeapTuple, colLengths []datatype.ColLen) (int, bool) {
@@ -675,15 +778,18 @@ type ChunkPos struct {
 }
 
 type ToastFile struct {
-	Path       string
-	PageSize   int
-	PosIndex   map[uint32][]ChunkPos
-	PageCache  map[int]map[int][]byte
-	CacheOrder []int
-	CacheMax   int
-	PgVersion  int
-	IsKB       bool
-	Decryptor  PageDecryptor // v1.0.39 TDE：TOAST 页解密（与主表同密钥；免费版为 nil）
+	Path             string
+	PageSize         int
+	PosIndex         map[uint32][]ChunkPos
+	PageCache        map[int]map[int][]byte
+	CacheOrder       []int
+	CacheMax         int
+	PgVersion        int
+	IsKB             bool
+	Decryptor        PageDecryptor // v1.0.39 TDE：TOAST 页解密（与主表同密钥；免费版为 nil）
+	RequireDecryptor bool
+	KeyMissingCount  int64
+	ToastRelID       uint32 // 所属 TOAST 关系 OID；0 表示调用方无法提供
 	// v1.2.20：加密表 + TOAST 非空但索引为 0 —— 实测金仓 V9R1C10 的加密表 TOAST
 	// 使用独立于表密钥的密钥，--enckey 解不开（主表页可解、TOAST 页解后仍随机）。
 	// 此时外置列必然全部降级为 NULL，必须判 fail，不能只 warn。
@@ -696,6 +802,10 @@ type ToastFile struct {
 	// v1.0.44 P2-3：TOAST 数据损坏计数（atomic，并行 worker 安全；报告输出）
 	MissingCount int64 // 外联 chunk 缺失/长度不符（整列降级占位符）
 	CorruptCount int64 // 压缩数据解压失败（datatype.ToastDecompress 返回 nil）
+	// v1.4.3（三审 E4）：TOAST 页读取/解密失败次数。此前 segReadAt 的 I/O 与
+	// TDE 解密错误被 FetchAndReassemble 一律当缺失（只 warn），错密钥/坏页
+	// 导致的外联列不可恢复被静默降级；现计入 CorruptCount（integrity fail）。
+	readErrPages int64
 	// v1.2.20：打不开的段文件（与 RowIter.segErrors 同款；TOAST 并行索引
 	// worker 里 open 失败也要机读留痕，随宿主表条目输出）
 	segErrMu        sync.Mutex
@@ -721,6 +831,16 @@ func (tf *ToastFile) RecordSegError(path string, errMsg string) {
 	} else {
 		tf.segErrTruncated = true
 	}
+}
+
+// ReadErrPages：TOAST 页读取/解密失败次数（v1.4.3 六审 B1：索引预建阶段的
+// 解密失败也计入；export.go 用它扩展"索引为空即 fail"的判据，避免单页/全
+// 失败文件 ≤8192B 时 EncIndexEmpty 不置位、外置列全 NULL 仍 rc=0）。
+func (tf *ToastFile) ReadErrPages() int64 {
+	if tf == nil {
+		return 0
+	}
+	return atomic.LoadInt64(&tf.readErrPages)
 }
 
 // SegErrorsSnapshot：TOAST 侧不可读段明细副本（报告用）。
@@ -953,7 +1073,7 @@ func toastLightTuple(raw []byte, tHoff int, nulls []bool) (uint32, uint32) {
 	}
 	chunkID := datatype.U32(raw, tHoff)
 	chunkSeq := datatype.U32(raw, tHoff+4)
-	if !(1 <= chunkID && chunkID <= 100000000) {
+	if chunkID == 0 {
 		return 0, 0
 	}
 	if !(0 <= chunkSeq && chunkSeq <= 1000000) {
@@ -986,7 +1106,7 @@ func fieldsToChunk(fields []*[]byte) (uint32, uint32, []byte) {
 	}
 	chunkID := datatype.U32(*fields[0], 0)
 	chunkSeq := datatype.U32(*fields[1], 0)
-	if !(1 <= chunkID && chunkID <= 100000000) {
+	if chunkID == 0 {
 		return 0, 0, nil
 	}
 	if !(0 <= chunkSeq && chunkSeq <= 1000000) {
@@ -1071,11 +1191,17 @@ func extractPageChunks(raw []byte, pageno int, ps int, wantPayload bool) [][4]in
 					}
 				}
 			}
-			est := 0
+			// v1.4.6（十二审 P2-9）：旧实现把 THoff+NAttrs（属性个数）当元组字节
+			// 长度，短步长在前一页的压缩 chunk 行上会把指针推进到元组中部，后续
+			// 长 TOAST 链漏读。按 TOAST 关系布局计算真实元组尺寸；越界时
+			// calculateTupleSize 返回数据区剩余长度，循环自然收敛。
+			est := HEAP_TUPLE_HEADER_SIZE
 			if tup != nil {
-				est = tup.THoff + tup.NAttrs
-			} else {
-				est = 23
+				if sz, _ := calculateTupleSize(tup, toastColLengths); sz > 0 {
+					est = sz
+				} else {
+					est = tup.THoff
+				}
 			}
 			nxt := (est + 7) &^ 7
 			if nxt < 8 {
@@ -1087,8 +1213,33 @@ func extractPageChunks(raw []byte, pageno int, ps int, wantPayload bool) [][4]in
 	return out
 }
 
+func (tf *ToastFile) recordResidualPages() {
+	for _, seg := range SegFiles(tf.Path) {
+		fi, err := os.Stat(seg)
+		if err != nil {
+			continue
+		}
+		remainder := fi.Size() % int64(tf.PageSize)
+		if remainder == 0 {
+			continue
+		}
+		f, err := os.Open(seg)
+		if err != nil {
+			continue
+		}
+		tail := make([]byte, remainder)
+		n, err := f.ReadAt(tail, fi.Size()-remainder)
+		f.Close()
+		if err == nil && n == len(tail) && !ZeroPage(tail) {
+			atomic.AddInt64(&tf.CorruptCount, 1)
+			logx.Logf("警告: TOAST 文件 %s 含非零残页（%d 字节），未按完整页扫描", seg, remainder)
+		}
+	}
+}
+
 // 构建位置索引（light 模式）
 func (tf *ToastFile) BuildIndex(verbose bool) {
+	tf.recordResidualPages()
 	tf.PosIndex = make(map[uint32][]ChunkPos)
 	npages := 0
 	for _, p := range SegFiles(tf.Path) {
@@ -1113,7 +1264,17 @@ func (tf *ToastFile) BuildIndex(verbose bool) {
 		}
 		pageno := base
 		for {
-			if _, err := readFullPage(f, buf); err != nil {
+			_, rerr := readFullPage(f, buf)
+			if rerr != nil {
+				// v1.4.4（八审 P2）：索引预建的硬 I/O 错误此前完全静默 break。
+				// 清洁 EOF（n==0）是段正常结束；非零残页（ErrUnexpectedEOF）已由
+				// recordResidualPages 计 CorruptCount。唯独硬错误（EIO 等）既无
+				// 告警也不计 readErrPages——单页/≤8192B 段读失败使 PosIndex 为空时，
+				// export.go 的 ReadErrPages()>0 fail 门不触发，外置列全 NULL 仍 rc=0
+				// （与六审 B1 解密失败同款缺口，扩展到 I/O 读取失败）。
+				if rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+					atomic.AddInt64(&tf.readErrPages, 1)
+				}
 				break
 			}
 			allZero := true
@@ -1134,6 +1295,11 @@ func (tf *ToastFile) BuildIndex(verbose bool) {
 			// 仅 warn 级 toast_missing，rc=0。
 			if tf.Decryptor != nil {
 				if _, derr := tf.Decryptor.DecryptPage(buf); derr != nil {
+					// v1.4.3（六审 B1）：索引预建解密失败必须留痕。旧实现仅
+					// continue：TOAST 全解不开且文件 ≤8192B 时 export.go 的
+					// EncIndexEmpty（按文件大小判定）不置位，外置列全 NULL 仍
+					// rc=0——数据丢失没有任何 fail 级证据。
+					atomic.AddInt64(&tf.readErrPages, 1)
 					pageno++
 					continue
 				}
@@ -1173,6 +1339,7 @@ func (tf *ToastFile) BuildIndexParallel(workers int, verbose bool) {
 		tf.BuildIndex(verbose)
 		return
 	}
+	tf.recordResidualPages()
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	localMaps := make([]map[uint32][]ChunkPos, workers)
@@ -1219,11 +1386,21 @@ func (tf *ToastFile) BuildIndexParallel(workers int, verbose bool) {
 				}
 				n, err := curFile.ReadAt(buf, int64(off)*int64(tf.PageSize))
 				if err != nil || n < tf.PageSize {
+					// v1.4.4（八审 P2）：按期望页号读取却短读/出错。清洁 EOF 残页
+					// 已由 recordResidualPages 计 CorruptCount；硬 I/O 错误（非 EOF、
+					// 非文件不存在）此前静默 continue，计 readErrPages 留 fail 级痕迹
+					// （与串行索引预建/loadPagePayloads 同口径）。
+					if err != nil && err != io.EOF && !errors.Is(err, os.ErrNotExist) {
+						atomic.AddInt64(&tf.readErrPages, 1)
+					}
 					continue
 				}
 				// v1.0.39 TDE：TOAST 索引预建同样需要先解密页
 				if tf.Decryptor != nil {
 					if _, derr := tf.Decryptor.DecryptPage(buf[:n]); derr != nil {
+						// v1.4.3（六审 B1）：同串行索引预建——解密失败计入
+						// readErrPages，避免 fail 级证据缺失。
+						atomic.AddInt64(&tf.readErrPages, 1)
 						continue
 					}
 				}
@@ -1293,6 +1470,12 @@ func (tf *ToastFile) loadPagePayloads(pageno int) map[int][]byte {
 	buf := make([]byte, tf.PageSize)
 	_, err := tf.segReadAt(buf, pageno)
 	if err != nil {
+		// v1.4.3（三审 E4）：段文件不存在属缺失（调用方按 missing 记账）；
+		// I/O 错误与 TDE 解密失败意味着外联数据不可恢复，计入损坏（fail）。
+		if !errors.Is(err, os.ErrNotExist) {
+			atomic.AddInt64(&tf.readErrPages, 1)
+			atomic.AddInt64(&tf.CorruptCount, 1)
+		}
 		return nil
 	}
 	result := map[int][]byte{}
@@ -1324,29 +1507,38 @@ func (tf *ToastFile) FetchAndReassemble(valueid uint32, expectedSize int) []byte
 	if !ok || len(positions) == 0 {
 		return nil
 	}
-	parts := make([][]byte, 0, len(positions))
+	// PosIndex 通常已按 Seq 排序，但调用方也可能直接注入索引。
+	// 复制后排序，避免修改共享映射；随后强制 seq=0..N-1，缺号或重复都视为损坏。
+	ordered := append([]ChunkPos(nil), positions...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Seq < ordered[j].Seq })
+	for i, p := range ordered {
+		if p.Seq != uint32(i) {
+			return nil
+		}
+	}
+	parts := make([][]byte, 0, len(ordered))
 	total := 0
-	for _, p := range positions {
+	for _, p := range ordered {
 		payloads := tf.loadPagePayloads(p.Pageno)
 		if payloads == nil {
-			continue
+			return nil
 		}
-		payload, ok2 := payloads[p.Off]
-		if !ok2 {
-			continue
+		payload, ok := payloads[p.Off]
+		if !ok || payload == nil {
+			return nil
+		}
+		if len(payload) > expectedSize-total && expectedSize > 0 {
+			return nil
 		}
 		parts = append(parts, payload)
 		total += len(payload)
 	}
-	if len(parts) == 0 {
+	if total == 0 || (expectedSize > 0 && total != expectedSize) {
 		return nil
 	}
 	out := make([]byte, 0, total)
 	for _, p := range parts {
 		out = append(out, p...)
-	}
-	if expectedSize > 0 && len(out) != expectedSize {
-		return nil
 	}
 	return out
 }
@@ -1362,6 +1554,19 @@ type Row struct {
 	//   疑似 → "-- SUSPECTED_DELETED ctid=(p,n)"
 	// 两者 Deleted 均为 true，旧解析脚本按 Deleted 处理仍然兼容。
 	Suspect bool
+}
+
+// deletedOutputRow：保持 v1.2.30 统计口径——--deleted 只计确定删除，
+// --only-deleted 计全部删除候选。调用点必须在 emit 成功后执行，避免并行
+// worker 预先解析 pending 页时把尚未输出的行计入 DeletedOut。
+func (ri *RowIter) deletedOutputRow(row *Row) bool {
+	return row != nil && row.Deleted && (ri.OnlyDeleted || (ri.IncludeDel && !row.Suspect))
+}
+
+func (ri *RowIter) recordDeletedEmit(row *Row) {
+	if ri.deletedOutputRow(row) {
+		atomic.AddInt64(&ri.DeletedOut, 1)
+	}
 }
 
 // 检查 varlena 是否外联：返回 (payload, isExt, extInfo)
@@ -1399,7 +1604,10 @@ func CheckExternal(raw []byte) ([]byte, bool, *datatype.ExternalInfo) {
 	return raw, false, nil
 }
 
-func decodeFields(fields []*[]byte, tm *TableMeta, toast *ToastFile) []*string {
+// orphan：可选计数通道（v1.4.3 六审 B2）。外置指针存在但 toast==nil 时累加，
+// 由 RowIter.ToastMissing 汇总——旧实现该路径静默降级 NULL、报告零计数。
+// 探测/测试等无 RowIter 上下文的调用传 nil。
+func decodeFields(fields []*[]byte, tm *TableMeta, toast *ToastFile, orphan *int64) []*string {
 	values := make([]*string, 0, len(tm.Columns))
 	// 注意：RoleMap 由 main.go 在解析开始前一次性 datatype.SetRoleMap 注入（并发解析期只读，不再此处写）
 	for i, col := range tm.Columns {
@@ -1419,16 +1627,61 @@ func decodeFields(fields []*[]byte, tm *TableMeta, toast *ToastFile) []*string {
 		isVarCol := col.AttLen == -1 || varlenaTypes[col.TypeOID]
 		rawB := *raw
 		if isVarCol && len(rawB) > 0 {
+			// ParseExternalPointer 会拒绝 valueid/toastrelid<100、尺寸为零或越界等
+			// 损坏指针。此类指针不能再按普通内联 varlena 解码成空串；有 TOAST
+			// 上下文时登记 CorruptCount，否则交给 DecodeValue 输出整值 hex。
+			kind, _, _, _ := datatype.VarlenaParse(rawB, 0)
+			if kind == datatype.VARLENA_EXTERNAL && datatype.ParseExternalPointer(rawB, 0) == nil && toast != nil {
+				atomic.AddInt64(&toast.CorruptCount, 1)
+				values = append(values, &toastCorruptPlaceholder)
+				continue
+			}
 			_, isExt, ext := CheckExternal(rawB)
 			if isExt && toast != nil {
-				reassembled := toast.FetchAndReassemble(ext.ValueID, 0)
-				if reassembled == nil {
-					// v1.0.44 P2-3：TOAST 缺失计数（不再静默）
-					atomic.AddInt64(&toast.MissingCount, 1)
-					values = append(values, &toastMissingPlaceholder) // v1.2.28：哨兵指针（审计 #17b）
+				if tm.ToastRelID != 0 && ext.ToastRelID != tm.ToastRelID {
+					atomic.AddInt64(&toast.CorruptCount, 1)
+					values = append(values, &toastCorruptPlaceholder)
 					continue
 				}
+				if toast.RequireDecryptor && toast.Decryptor == nil {
+					atomic.AddInt64(&toast.KeyMissingCount, 1)
+					values = append(values, &toastMissingPlaceholder)
+					continue
+				}
+				// va_rawsize 含 4B varlena 头：未压缩外联值的重组长度是
+				// RawSize-4；压缩外联值重组得到的字节流是 [4B tcinfo + 压缩流]，
+				// 总长恰为 va_extsize。v1.4.3（五审 P0·PG18 实库复现）：旧实现
+				// 按 ExtSize-4 取流长，把 tcinfo 也从长度里扣掉——但 toast 表里
+				// 的 chunk 数据（含 tcinfo）总字节就是 ExtSize（PG toast_save_datum：
+				// data_todo=VARSIZE-4 含 tcinfo，VARATT_EXTERNAL_SET_SIZE_AND_
+				// COMPRESS_METHOD 以 data_todo 记 va_extsize），重组校验
+				// total!=expected 必失败 → 所有压缩外联值（pglz/lz4 大字段）
+				// 被当缺失导出 NULL。ToastDecompress 本就期望 tcinfo 前缀。
 				expected := int(ext.RawSize) - 4
+				reassembledSize := expected
+				if ext.Compressed {
+					reassembledSize = int(ext.ExtSize)
+				}
+				if expected <= 0 || reassembledSize <= 0 {
+					atomic.AddInt64(&toast.MissingCount, 1)
+					values = append(values, &toastMissingPlaceholder)
+					continue
+				}
+				beforeReadErr := atomic.LoadInt64(&toast.readErrPages)
+				reassembled := toast.FetchAndReassemble(ext.ValueID, reassembledSize)
+				if reassembled == nil {
+					// v1.4.3（三审 E4）：本次重组期间发生过页读取/解密失败
+					// （CorruptCount 已在 loadPagePayloads 累加）时输出损坏占位符，
+					// 不再伪装成"缺失"（后者只 warn，掩盖错密钥/坏页）。
+					if atomic.LoadInt64(&toast.readErrPages) > beforeReadErr {
+						values = append(values, &toastCorruptPlaceholder)
+					} else {
+						// v1.0.44 P2-3：TOAST 缺失计数（不再静默）
+						atomic.AddInt64(&toast.MissingCount, 1)
+						values = append(values, &toastMissingPlaceholder) // v1.2.28：哨兵指针（审计 #17b）
+					}
+					continue
+				}
 				if ext.Compressed {
 					data := datatype.ToastDecompress(reassembled, expected, ext.Method)
 					if data == nil {
@@ -1448,6 +1701,13 @@ func decodeFields(fields []*[]byte, tm *TableMeta, toast *ToastFile) []*string {
 				}
 				rawB = datatype.RebuildVarlena(rawB)
 			} else if isExt && toast == nil {
+				// v1.4.3（六审 B2 / 七审修正）：只有目录本身不一致（外联列但
+				// ToastRelID==0）才算孤指针缺失。--count 等有意不加载 TOAST 的
+				// 路径（ToastRelID!=0、toast==nil）不解码值，不能虚报
+				// toast_missing 告警（七审确认回归：count --report 恒告警）。
+				if orphan != nil && tm.ToastRelID == 0 {
+					atomic.AddInt64(orphan, 1)
+				}
 				values = append(values, &toastMissingPlaceholder) // v1.2.28：哨兵指针（审计 #17b）
 				continue
 			}
@@ -1479,19 +1739,28 @@ func isToastPlaceholder(v *string) bool {
 
 // dumpRows：两阶段（标准 ItemId → 扫描回退）
 type RowIter struct {
-	TM           *TableMeta
-	Toast        *ToastFile
-	IncludeDel   bool
-	OnlyDeleted  bool
+	TM          *TableMeta
+	Toast       *ToastFile
+	IncludeDel  bool
+	OnlyDeleted bool
+	// v1.4.3（六审 B2）：外置 TOAST 指针存在但无 TOAST 上下文（ToastRelID==0
+	// 却有外联列，catalog 不一致）而降级为 NULL 的列数（atomic）。旧实现零
+	// 计数——外置大字段静默变 NULL，报告 toast_missing=0 无任何证据。
+	OrphanExtMissing int64
+	// v1.2.30：count 模式审计拆分——本轮实际作为"删除行"输出的行数
+	// （--deleted 下仅"确定已删除"行计入；--only-deleted 下所有 deleted 行计入；
+	// 纯 --count 恒为 0，因为死行在导出前已被过滤）。atomic 并行安全。
+	DeletedOut   int64
 	Limit        int
 	PageSize     int
 	PGVersion    int
 	IsKB         bool
 	Path         string
 	badPages     []int
-	badMu        sync.Mutex // v1.0.44 P2-2：保护 badPages 追加（并行 worker 安全）
-	badTruncated bool       // v1.2.20：明细已达上限，后续坏页只计 BadCount（报告 bad_pages_truncated）
-	BadCount     int64      // v1.0.38：坏页计数（atomic，并行 worker 安全；报告用）
+	shortTails   map[int]bool // 已记账残页，避免预扫与正式扫描重复计数
+	badMu        sync.Mutex   // v1.0.44 P2-2：保护 badPages 追加（并行 worker 安全）
+	badTruncated bool         // v1.2.20：明细已达上限，后续坏页只计 BadCount（报告 bad_pages_truncated）
+	BadCount     int64        // v1.0.38：坏页计数（atomic，并行 worker 安全；报告用）
 	VerboseDebug bool
 	Parallel     int           // 行解析 worker 数（>1 启用按页分片并发解析）
 	Decryptor    PageDecryptor // v1.0.39 TDE：页读取后解密（offset64+ SM4-ECB；免费版为 nil）
@@ -1601,10 +1870,50 @@ func (ri *RowIter) SegErrorsSnapshot() (map[string]string, bool) {
 //   - 单页读失败（坏扇区）：通常只影响个别页，进程级 once 足够；
 //   - 解密失败（错 --enckey / --wallet-password）：会影响整表，必须单独文案。
 var (
-	segOpenWarned  sync.Map // key: 段路径
-	pageReadWarned sync.Once
-	decryptWarned  sync.Once
+	segOpenWarned   sync.Map // key: 段路径
+	pageReadWarned  sync.Once
+	decryptWarned   sync.Once
+	shortTailLogged sync.Map // key: 段路径，并行 worker 也只告警一次
 )
+
+func (ri *RowIter) recordShortTail(path string, pageno int) {
+	if ri == nil {
+		return
+	}
+	ri.badMu.Lock()
+	if ri.shortTails == nil {
+		ri.shortTails = map[int]bool{}
+	}
+	if ri.shortTails[pageno] {
+		ri.badMu.Unlock()
+		return
+	}
+	ri.shortTails[pageno] = true
+	atomic.AddInt64(&ri.BadCount, 1)
+	if len(ri.badPages) < maxBadPagesDetail {
+		ri.badPages = append(ri.badPages, pageno)
+	} else {
+		ri.badTruncated = true
+	}
+	ri.badMu.Unlock()
+	if _, loaded := shortTailLogged.LoadOrStore(path, struct{}{}); !loaded {
+		logx.Logf("警告: 段文件 %s 第 %d 页为非零短尾残页，未扫描该页；已计入 bad_blocks/bad_pages", path, pageno)
+	}
+}
+
+func (ri *RowIter) pageReadFailed(path string, pageno, n int, buf []byte, err error) {
+	if err == io.EOF {
+		return
+	}
+	if err == io.ErrUnexpectedEOF && n > 0 {
+		if !ZeroPage(buf[:n]) {
+			ri.recordShortTail(path, pageno)
+		}
+		return
+	}
+	ri.addBadPage(pageno)
+	warnPageReadOnce(path, err)
+}
 
 // segErrRecorder：段打开失败记账接口（*RowIter 与 *ToastFile 均实现）。
 // v1.2.20：open 失败从"stderr 一次性告警"升级为"告警 + 报告机读留痕"。
@@ -1690,14 +1999,27 @@ func suspectCipherPage(b []byte) bool {
 
 // TupleSane：严格元组自洽性判定（错密钥/密文页检测用，不对数据放宽）。
 // v1.0.54：从 tde_verify.go（-tags tde）下沉到公共文件——免费版的密文页探测同样需要。
+// ncols < 0 表示列数未知；只有目录明确为零列时才接受 natts=0。
 func TupleSane(raw []byte, ncols int) bool {
 	if len(raw) < 24 {
+		return false
+	}
+	// v1.4.3（六审 B3）：t_xmin=0（InvalidTransactionId）的"元组"在真实 heap
+	// 中不存在——清空页碎片/损坏数据可能拼出自洽的假头。标准解析路径此前不
+	// 拒绝，而 CLOG 又把 xid<3 当已提交 → 伪元组以活行导出（垃圾行混入）。
+	// 零属性路径的 zeroAttrTupleSane 早有同一检查；回退线性扫描也显式跳过
+	// txmin==0（v1.0.63 B-5），此处统一。
+	if datatype.U32(raw, 0) == 0 {
 		return false
 	}
 	infomask2 := datatype.U16(raw, 18)
 	infomask := datatype.U16(raw, 20)
 	natts := int(infomask2 & datatype.HEAP_NATTS_MASK)
-	if natts < 1 || natts > 1600 {
+	if ncols == 0 {
+		if natts != 0 || !zeroAttrTupleSane(raw) {
+			return false
+		}
+	} else if natts == 0 || natts > 1600 {
 		return false
 	}
 	if ncols > 0 && natts > ncols+8 { // +8：ALTER TABLE 残留 att 容差
@@ -1713,6 +2035,17 @@ func TupleSane(raw []byte, ncols int) bool {
 		return false
 	}
 	return true
+}
+
+func zeroAttrTupleSane(raw []byte) bool {
+	if len(raw) < HEAP_TUPLE_HEADER_SIZE || datatype.U16(raw, 18)&datatype.HEAP_NATTS_MASK != 0 {
+		return false
+	}
+	infomask := datatype.U16(raw, 20)
+	return raw[22] == (HEAP_TUPLE_HEADER_SIZE+7)&^7 &&
+		datatype.U32(raw, 0) != 0 && datatype.U16(raw, 16) != 0 &&
+		datatype.U16(raw, 18)&^uint16(0x0600) == 0 &&
+		infomask&^uint16(0xFF0F) == 0 && infomask&(0x0001|0x0008) == 0
 }
 
 // ZeroPage：整页是否全 0（未使用的页/损坏页）。
@@ -1760,7 +2093,7 @@ func hasSaneTuple(b []byte, lower, upper int) bool {
 		if ln < 24 || off < 24 || off+ln > len(b) {
 			continue
 		}
-		if TupleSane(b[off:off+ln], 0) {
+		if TupleSane(b[off:off+ln], -1) {
 			sane++
 			if sane >= 2 {
 				return true
@@ -1852,10 +2185,11 @@ func (ri *RowIter) BadPagesSnapshot() []int {
 
 // ToastMissing / ToastCorrupt：TOAST 损坏计数（v1.0.44 P2-3，报告用；无 TOAST 时为 0）
 func (ri *RowIter) ToastMissing() int64 {
+	n := atomic.LoadInt64(&ri.OrphanExtMissing) // v1.4.3（六审 B2）：孤外置指针缺失
 	if ri.Toast == nil {
-		return 0
+		return n
 	}
-	return atomic.LoadInt64(&ri.Toast.MissingCount)
+	return n + atomic.LoadInt64(&ri.Toast.MissingCount)
 }
 
 func (ri *RowIter) ToastCorrupt() int64 {
@@ -1865,13 +2199,38 @@ func (ri *RowIter) ToastCorrupt() int64 {
 	return atomic.LoadInt64(&ri.Toast.CorruptCount)
 }
 
-// iterTuples 返回 (元组列表, 页布局是否合法)。
+func (ri *RowIter) HasExternalToast() bool {
+	if ri.Toast == nil || !ri.Toast.RequireDecryptor {
+		return false
+	}
+	atomic.StoreInt64(&ri.Toast.KeyMissingCount, 0)
+	c := buildFmtCtx(ri.TM, fmtSQL, false, nil, ",")
+	emit := func(string) bool { return atomic.LoadInt64(&ri.Toast.KeyMissingCount) == 0 }
+	found, _ := ri.probeStandard()
+	if found {
+		if ri.Parallel > 1 {
+			ri.streamStdParallel(c, emit)
+		} else {
+			ri.streamStdSerial(c, emit)
+		}
+	} else if ri.Parallel > 1 {
+		ri.streamScanParallel(c, emit)
+	} else {
+		ri.streamScanSerial(c, emit)
+	}
+	return atomic.LoadInt64(&ri.Toast.KeyMissingCount) > 0
+}
+
+// iterTuples 返回 (元组列表, 页布局及 ItemId 结构是否合法)。
 // v1.0.55（B1）：此前用 nil 同时表达三种含义——布局非法（真坏页）、全零页、
 // 布局合法但页内无可见元组——调用点把 nil 一律记为坏页，导致 VACUUM 后的
 // 合法空页（lower=24/upper=8192、行指针为 0，页头完全自洽）被误报
 // 「损坏数据块」并拉低 verdict（实测 2 万行删半 + VACUUM 误报 102 坏页）。
-// 现拆分为双返回值：只有布局非法且非全零页才算坏页；全零页与合法空页
-// （含「有布局但 0 个 NORMAL 行指针」）都按正常页处理。
+// 现拆分为双返回值：布局非法且非全零页，或布局可识别但 ItemId/候选元组结构
+// 非法，才算坏页；全零页、合法空页（含「有布局但 0 个 NORMAL 行指针」）以及
+// 仅含合法死行/非 NORMAL ItemId 的页面都按正常页处理。
+// 布局可识别但 NORMAL ItemId 越界/重叠，或候选元组解析失败时同样返回 false，
+// 由实际扫描路径按页记账一次；预扫不得记账，避免与正式扫描重复计数。
 func (ri *RowIter) IterTuples(pageno int, page []byte) ([][2]interface{}, bool) {
 	lay := TryStandardLayout(page, ri.PageSize)
 	if lay == nil {
@@ -1882,28 +2241,52 @@ func (ri *RowIter) IterTuples(pageno int, page []byte) ([][2]interface{}, bool) 
 	}
 	var out [][2]interface{}
 	lower := int(lay.Lower)
+	nExpected := physicalNatts(ri.TM)
+	var occupied [][2]int
+	structurallyBad := false
 	for i := 0; lay.HeaderEnd+4*i+4 <= lower; i++ {
 		rawID := uint32(datatype.U16(page, lay.HeaderEnd+4*i)) | uint32(datatype.U16(page, lay.HeaderEnd+4*i+2))<<16
 		off := int(rawID & 0x7FFF)
 		flags := (rawID >> 15) & 0x03
 		ln := int((rawID >> 17) & 0x7FFF)
-		if flags != ITEMID_NORMAL || off >= ri.PageSize || ln > ri.PageSize || off+ln > ri.PageSize {
+		end := off + ln
+		// 非 NORMAL ItemId（重定向/未使用）没有可解析的元组载荷，不能因
+		// 其偏移/长度为零而误报损坏。
+		if flags != ITEMID_NORMAL {
 			continue
 		}
-		tup := ParseTuple(page[off:off+ln], ri.PGVersion)
-		if tup == nil {
+		if ln < HEAP_TUPLE_HEADER_SIZE || off < int(lay.Upper) || end > int(lay.Special) {
+			structurallyBad = true
+			continue
+		}
+		overlap := false
+		for _, r := range occupied {
+			if off < r[1] && end > r[0] {
+				overlap = true
+				break
+			}
+		}
+		if overlap {
+			structurallyBad = true
+			continue
+		}
+		occupied = append(occupied, [2]int{off, end})
+		tup := ParseTuple(page[off:end], ri.PGVersion)
+		if tup == nil || !tup.admissionSane(nExpected) {
+			structurallyBad = true
 			continue
 		}
 		out = append(out, [2]interface{}{i, tup})
 	}
-	return out, true
+	return out, !structurallyBad
 }
 
 // buildRow：把已解析的元组转成输出行。
 //
 // v1.0.62（P3）语义澄清：posTag 第二项有两种来源，输出格式相同但含义不同——
-//   - ItemId 路径（streamStd*）：posTag[1] = line pointer 下标（0 基，
-//     等价 PG 的 ctid 第二项 = 下标+1，可直接用于 WHERE ctid='(p, i+1)'）；
+//   - ItemId 路径（streamStd*）：posTag[1] = line pointer 序号（1 基，与 PG 的
+//     ctid 第二项一致，可直接用于 WHERE ctid='(p, n)'；v1.4.2 修正了此前输出
+//     0 基下标导致首个 ItemId 显示为 (page,0) 的缺陷）；
 //   - 线性扫描回退（streamScan*）：页布局不可识别，ItemId 数组不可用，
 //     posTag[1] = 元组在页内的**字节偏移**，仅用于定位，不能当 itemid 查询。
 //
@@ -1958,12 +2341,27 @@ func (ri *RowIter) buildRow(tup *HeapTuple, posTag [2]int) *Row {
 	// 否则位图/值区错位导致丢行。
 	natts := tup.NAttrs
 	colLengths := buildColLengths(ri.TM)
-	if natts > 0 && natts < len(colLengths) {
-		colLengths = colLengths[:natts]
-		tup.NAttrs = natts
-	}
 	nulls := tup.GetNulls()
-	fields, badCol := datatype.ExtractFieldsDirectEx(tup.Raw, tup.THoff, nulls, colLengths)
+	var fields []*[]byte
+	var badCol int
+	if natts > 0 && natts < len(colLengths) {
+		// v1.4.3（四审 P1）：PG11+ atthasmissing。ADD COLUMN ... DEFAULT 不重写旧行，
+		// 旧行 natts 小于目录列数；尾列的值由 pg_attribute.attmissingval 的快照默认值
+		// 决定（服务端读旧行时同样补该值），而非 NULL。先按行内布局解析前 natts 列，
+		// 再把其后列按 Missing 补齐（无 Missing 的仍为 NULL）。金仓（PG9.6 内核）
+		// 无此机制，Missing 恒 nil，行为与旧版一致。
+		fields, badCol = datatype.ExtractFieldsDirectEx(tup.Raw, tup.THoff, nulls, colLengths[:natts])
+		full := make([]*[]byte, len(colLengths))
+		copy(full, fields)
+		for i := natts; i < len(full) && i < len(ri.TM.Columns); i++ {
+			if m := ri.TM.Columns[i].Missing; len(m) > 0 {
+				full[i] = &m
+			}
+		}
+		fields = full
+	} else {
+		fields, badCol = datatype.ExtractFieldsDirectEx(tup.Raw, tup.THoff, nulls, colLengths)
+	}
 	if badCol >= 0 {
 		// v1.2.13：列头越界/非法 → 该列及后续列已降级为 NULL。旧实现此路径
 		// 完全静默（无日志、report bad_blocks 仍为 0），回灌成功但值已丢失。
@@ -1979,7 +2377,7 @@ func (ri *RowIter) buildRow(tup *HeapTuple, posTag [2]int) *Row {
 			}
 		}
 	}
-	values := decodeFields(fields, ri.TM, ri.Toast)
+	values := decodeFields(fields, ri.TM, ri.Toast, &ri.OrphanExtMissing)
 	atomic.AddInt64(&ri.ProgressRows, 1) // v1.0.40 --progress
 	// v1.2.2 修复（BUG-10）：标记规则按「模式族」统一，而非按 single flag 分裂。
 	//
@@ -2031,6 +2429,34 @@ type fmtCtx struct {
 	// "cannot insert a non-DEFAULT value into column"。CSV/\copy 路径无需（COPY 不受限）。
 	overriding string
 	batch      bool // v1.0.38：多值 INSERT 模式，formatRow 输出 VALUES 元组（不含 INSERT 头）
+	defaults   bool // 零列表必须逐行使用 DEFAULT VALUES，不能合成 VALUES 元组
+}
+
+// OrderedFields：把 --fields 的用户顺序归一为「实际存在且去重」的列名序列。
+//
+// v1.4.2（审计 P1-2）：数据输出（outIdx）、CSV 表头与导入脚本的 \copy 列清单
+// 必须共用同一份有序投影，否则 --fields b,a 会让数据按 b,a 输出而脚本按
+// (b,a) 却对不上表列顺序以外的场景产生错列。返回值 nil 表示未指定 --fields。
+func OrderedFields(tm *TableMeta, fields []string) []string {
+	if fields == nil || tm == nil {
+		return nil
+	}
+	live := make(map[string]bool, len(tm.Columns))
+	for _, c := range tm.Columns {
+		if !c.Dropped && c.AttGenerated != "v" {
+			live[c.Name] = true
+		}
+	}
+	out := make([]string, 0, len(fields))
+	seen := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		if f == "" || seen[f] || !live[f] {
+			continue
+		}
+		seen[f] = true
+		out = append(out, f)
+	}
+	return out
 }
 
 func buildFmtCtx(tm *TableMeta, mode fmtMode, completeInsert bool, fields []string, delimiter string) *fmtCtx {
@@ -2043,13 +2469,20 @@ func buildFmtCtx(tm *TableMeta, mode fmtMode, completeInsert bool, fields []stri
 	}
 	outIdx := make([]int, 0)
 	if fields != nil {
-		fset := map[string]bool{}
-		for _, f := range fields {
-			fset[f] = true
-		}
+		// v1.4.2 修复（审计 P1-2）：旧实现按列集合过滤、始终按表顺序输出，而
+		// 导入脚本按用户给定顺序生成列清单（--fields b,a → \copy t (b,a)），
+		// 类型兼容时会静默灌错列。现按用户给定顺序投影。
+		idxByName := make(map[string]int, len(liveCols))
 		for i, c := range liveCols {
-			if fset[c.Name] {
+			if _, ok := idxByName[c.Name]; !ok {
+				idxByName[c.Name] = i
+			}
+		}
+		seen := make(map[int]bool, len(fields))
+		for _, f := range fields {
+			if i, ok := idxByName[f]; ok && !seen[i] {
 				outIdx = append(outIdx, i)
+				seen[i] = true
 			}
 		}
 	} else {
@@ -2061,7 +2494,8 @@ func buildFmtCtx(tm *TableMeta, mode fmtMode, completeInsert bool, fields []stri
 	if mode == fmtSQL {
 		c.verb = "INSERT INTO"
 		c.target = QuoteName(tm.Schema) + "." + QuoteName(tm.RelName)
-		if completeInsert {
+		c.defaults = len(liveCols) == 0 && len(outIdx) == 0
+		if completeInsert && !c.defaults {
 			quoted := make([]string, len(outIdx))
 			for i, idx := range outIdx {
 				quoted[i] = QuoteName(liveCols[idx].Name)
@@ -2091,6 +2525,13 @@ func (c *fmtCtx) headerLine() string {
 
 // formatRow：把一行格式化为输出字符串（SQL INSERT 或 CSV 行），逻辑与 v1.0.29 ToSQL/ToData 逐字节一致
 func (c *fmtCtx) formatRow(row *Row) string {
+	if c.defaults {
+		stmt := c.verb + " " + c.target + c.overriding + " DEFAULT VALUES;"
+		if row.Deleted {
+			stmt = delMark(row) + "\n" + stmt
+		}
+		return stmt
+	}
 	if c.mode == fmtCSV {
 		parts := make([]string, len(c.outIdx))
 		for i, idx := range c.outIdx {
@@ -2200,38 +2641,71 @@ func relSegPagesOf(pageSize int) int {
 // 而 SegFiles 被每个 worker 反复调用）。
 var segFilesCache sync.Map // path → []string
 
+// SegFiles 保留原有调用约定；底层错误由 SegFilesWithError 提供。兼容包装器
+// 只记录告警并回退到主路径，避免大规模修改现有调用方。
 func SegFiles(path string) []string {
 	if v, ok := segFilesCache.Load(path); ok {
 		return v.([]string)
 	}
-	files := buildSegFiles(path)
-	segFilesCache.Store(path, files)
+	files, err := SegFilesWithError(path)
+	if err != nil {
+		logx.Logf("警告: 枚举段文件失败 %s: %v —— 仅尝试主文件，导出可能不完整", path, err)
+		return []string{path}
+	}
 	return files
 }
 
+// SegFilesWithError：主文件 + 续段文件列表，并传播 stat/readdir 错误。
+func SegFilesWithError(path string) ([]string, error) {
+	if v, ok := segFilesCache.Load(path); ok {
+		return v.([]string), nil
+	}
+	files, err := buildSegFilesWithError(path)
+	if err != nil {
+		return nil, err
+	}
+	segFilesCache.Store(path, files)
+	return files, nil
+}
+
 func buildSegFiles(path string) []string {
+	files, err := SegFilesWithError(path)
+	if err != nil {
+		logx.Logf("警告: 枚举段文件失败 %s: %v", path, err)
+	}
+	return files
+}
+
+func buildSegFilesWithError(path string) ([]string, error) {
 	segs := map[int]string{0: path}
-	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
+	if fi, err := os.Stat(path); err != nil {
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("stat 主文件 %s: %w", path, err)
+		}
+		delete(segs, 0)
+	} else if !fi.Mode().IsRegular() {
 		delete(segs, 0)
 	}
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
-	if ents, err := os.ReadDir(dir); err == nil {
-		for _, e := range ents {
-			n := e.Name()
-			if n == base || !strings.HasPrefix(n, base+".") {
-				continue
-			}
-			suf := n[len(base)+1:]
-			idx, err := strconv.Atoi(suf) // 排除 _fsm/_vm/_init 等非数字后缀
-			if err != nil || idx <= 0 {
-				continue
-			}
-			segs[idx] = filepath.Join(dir, n)
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("readdir 段目录 %s: %w", dir, err)
+	}
+	for _, e := range ents {
+		n := e.Name()
+		if n == base || !strings.HasPrefix(n, base+".") {
+			continue
 		}
+		suf := n[len(base)+1:]
+		idx, err := strconv.Atoi(suf) // 排除 _fsm/_vm/_init 等非数字后缀
+		if err != nil || idx <= 0 {
+			continue
+		}
+		segs[idx] = filepath.Join(dir, n)
 	}
 	if len(segs) == 0 {
-		return []string{path}
+		return []string{path}, nil
 	}
 	maxIdx := 0
 	for k := range segs {
@@ -2256,7 +2730,7 @@ func buildSegFiles(path string) []string {
 			out = append(out, p)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // segPos：全局页号 → (段索引, 段内页号)；段边界按实际页大小计算（v1.0.49）
@@ -2275,10 +2749,18 @@ func segPos(pageno, pageSize int) (int, int) {
 // 统一为一张按实际大小累计的表，页号定位与页数统计共享同一推导。
 // SegPageTable：多段文件（1GB 分段）的全局页号 → (段文件, 段内页号) 映射表。
 type SegPageTable struct {
-	Paths []string
-	Base  []int // 每段起始全局页号（按实际页数累计）
-	Pages []int // 每段实际页数
-	Total int
+	Paths      []string
+	Base       []int // 每段起始全局页号（按实际页数累计）
+	Pages      []int // 每段实际完整页数
+	Total      int
+	ShortTails []ShortTailPage // 所有非零残页；不属于 Total，也不参与完整页扫描
+}
+
+// ShortTailPage 描述一个不能扫描的短尾残页。Page 是该段之后的全局页号，
+// Path 用于告警定位。并行扫描为每项发送独立哨兵，避免多段残页相互覆盖。
+type ShortTailPage struct {
+	Page int
+	Path string
 }
 
 func BuildSegPageTable(path string, pageSize int) *SegPageTable {
@@ -2302,23 +2784,24 @@ func buildSegPageTableFromPaths(rec segErrRecorder, paths []string, pageSize int
 			break
 		}
 		n := int(fi.Size() / int64(pageSize))
-		if n <= 0 {
-			// v1.2.20（T-2）：零页段不贡献页数。v1.2.28 修复（审计 #12）：旧实现
-			// continue 会把 Paths 压缩，Locate 返回的是压缩后下标，而所有调用方
-			// 仍用下标索引**原始** segPaths（segCache / worker 的 os.Open）——
-			// ".1 段 0 页 + .2 段有数据"时，.2 的全局页会被定位到 .1，读失败后
-			// 整页行被静默丢弃。改为占位登记（Pages=0、Base=Total）：下标恒与
-			// paths 一致；Locate 反向扫描时零页段与后一段 Base 相同、下标靠前者
-			// 不会胜出（从尾往头扫，真实段先命中），天然跳过。
-			st.Paths = append(st.Paths, p)
-			st.Base = append(st.Base, st.Total)
-			st.Pages = append(st.Pages, 0)
-			continue
-		}
+		// 零页段仍占位，保证 Paths/Base 下标与原始 segPaths 恒为 1:1。
 		st.Paths = append(st.Paths, p)
 		st.Base = append(st.Base, st.Total)
 		st.Pages = append(st.Pages, n)
 		st.Total += n
+		if remainder := fi.Size() % int64(pageSize); remainder > 0 {
+			tail := make([]byte, remainder)
+			if f, err := os.Open(p); err == nil {
+				read, rerr := f.ReadAt(tail, int64(n*pageSize))
+				f.Close()
+				if (rerr == nil || rerr == io.EOF) && read > 0 && !ZeroPage(tail[:read]) {
+					st.ShortTails = append(st.ShortTails, ShortTailPage{
+						Page: st.Base[len(st.Base)-1] + n,
+						Path: p,
+					})
+				}
+			}
+		}
 	}
 	return st
 }
@@ -2340,8 +2823,15 @@ func (st *SegPageTable) Locate(pageno int) (int, int) {
 // 与 rowHasValid(decodeFields 后) 语义一致：NULL→无效；空串("")→无效；__TOAST_MISSING__→无效
 func (ri *RowIter) probeRowValid(tup *HeapTuple) bool {
 	natts := tup.NAttrs
+	expected := physicalNatts(ri.TM)
 	colLengths := buildColLengths(ri.TM)
-	if natts > 0 && natts < len(colLengths) {
+	if natts == 0 {
+		return expected == 0 && zeroAttrTupleSane(tup.Raw)
+	}
+	if expected >= 0 && natts > expected {
+		return false
+	}
+	if natts < len(colLengths) {
 		colLengths = colLengths[:natts]
 	}
 	nulls := tup.GetNulls()
@@ -2410,7 +2900,8 @@ func (ri *RowIter) probeRowValid(tup *HeapTuple) bool {
 			if offset+item.AttLen > nraw {
 				return false
 			}
-			pos += item.AttLen
+			// v1.3.0（五审项5c）：删除死赋值 pos += item.AttLen——下一行立即 return，
+			// pos 的推进只服务于循环内的列游标，此处推进后永不再读。
 			return true // 定长非 NULL 即有值（decode 后必非空串）
 		}
 	}
@@ -2443,12 +2934,7 @@ func (ri *RowIter) probeStandard() (foundStandard, hasValid bool) {
 		for {
 			n, err := readFullPage(f, buf)
 			if err != nil {
-				// v1.2.20（A2）：readFullPage 对短读有告警但不记账，并行侧此前
-				// 连告警都没有。统一为"非 EOF 的读失败计一个坏页"。
-				// break 必须保留：短读后文件偏移已在 EOF，继续读会空转。
-				if err != io.EOF {
-					ri.addBadPage(pageno)
-				}
+				ri.pageReadFailed(seg, pageno, n, buf, err)
 				break
 			}
 			// v1.0.39 TDE：串行路径读页后解密
@@ -2460,8 +2946,14 @@ func (ri *RowIter) probeStandard() (foundStandard, hasValid bool) {
 					continue
 				}
 			}
-			items, _ := ri.IterTuples(pageno, buf)
+			items, layOK := ri.IterTuples(pageno, buf)
 			if len(items) > 0 {
+				foundStandard = true
+			}
+			// 基本页布局可识别、但 ItemId/元组结构损坏时也必须留在标准路径，
+			// 否则纯损坏页会因解析出 0 行而误走线性回退，绕过标准路径的坏页记账。
+			// 预扫只用于选路，不直接记 BadCount；正式扫描每页记一次。
+			if !layOK && (TryStandardLayout(buf, ri.PageSize) != nil || TryAutoLayout(buf, ri.PageSize) != nil) {
 				foundStandard = true
 			}
 			for _, it := range items {
@@ -2496,8 +2988,9 @@ func (ri *RowIter) probeStandard() (foundStandard, hasValid bool) {
 
 // pageLinesResult：worker 产出一页的格式化行（保序归并单元）
 type pageLinesResult struct {
-	pageno int
-	lines  []string
+	pageno  int
+	lines   []string
+	deleted []bool // 与 lines 一一对应；仅在归并 emit 成功后计数
 }
 
 // sendPageResult：向 results 发送页结果，阻塞期间轮询 stop；stop 置位立即返回 false，
@@ -2534,10 +3027,6 @@ func sendJob(jobs chan int, pageno int, stop *int32) bool {
 
 // streamStdSerial：标准 ItemId 模式流式输出（串行，Parallel<=1；多段文件遍历）
 func (ri *RowIter) streamStdSerial(c *fmtCtx, emit func(string) bool) {
-	npages := ri.PageCount()
-	if npages == 0 {
-		return
-	}
 	buf := make([]byte, ri.PageSize)
 	count := 0
 	base := 0
@@ -2558,12 +3047,7 @@ func (ri *RowIter) streamStdSerial(c *fmtCtx, emit func(string) bool) {
 		for {
 			n, err := readFullPage(f, buf)
 			if err != nil {
-				// v1.2.20（A2）：readFullPage 对短读有告警但不记账，并行侧此前
-				// 连告警都没有。统一为"非 EOF 的读失败计一个坏页"。
-				// break 必须保留：短读后文件偏移已在 EOF，继续读会空转。
-				if err != io.EOF {
-					ri.addBadPage(pageno)
-				}
+				ri.pageReadFailed(seg, pageno, n, buf, err)
 				break
 			}
 			// v1.0.39 TDE：串行路径读页后解密
@@ -2585,7 +3069,8 @@ func (ri *RowIter) streamStdSerial(c *fmtCtx, emit func(string) bool) {
 			for _, it := range items {
 				tup := it[1].(*HeapTuple)
 				idx := it[0].(int)
-				row := ri.buildRow(tup, [2]int{pageno, idx})
+				// v1.4.2（审计 P3）：ItemId 下标 0 基，PostgreSQL CTID 的 offnum 从 1 开始。
+				row := ri.buildRow(tup, [2]int{pageno, idx + 1})
 				if row == nil {
 					continue
 				}
@@ -2597,6 +3082,7 @@ func (ri *RowIter) streamStdSerial(c *fmtCtx, emit func(string) bool) {
 					f.Close()
 					return
 				}
+				ri.recordDeletedEmit(row)
 				count++
 				if ri.Limit > 0 && count >= ri.Limit {
 					f.Close()
@@ -2614,6 +3100,7 @@ func (ri *RowIter) streamStdSerial(c *fmtCtx, emit func(string) bool) {
 
 // ctidOffsetNotice：扫描回退路径的 CTID 语义提示（进程内只打一次）
 var ctidOffsetNotice sync.Once
+var fallbackVisibilityWarned sync.Once
 
 func noticeScanCTID() {
 	ctidOffsetNotice.Do(func() {
@@ -2621,14 +3108,17 @@ func noticeScanCTID() {
 	})
 }
 
+func (ri *RowIter) markUnhintedWithoutClog(pageno int) {
+	ri.addBadPage(pageno)
+	fallbackVisibilityWarned.Do(func() {
+		logx.Logf("警告: 表 %s 回退扫描第 %d 页发现无可见性提示且未提供 CLOG 的元组，已跳过并计入 bad_blocks；请提供 --clog 以恢复，当前导出不完整", ri.TM.FullName(), pageno)
+	})
+}
+
 // streamScanSerial：数据区扫描回退流式输出（串行；多段文件遍历）
 func (ri *RowIter) streamScanSerial(c *fmtCtx, emit func(string) bool) {
-	npages := ri.PageCount()
-	if npages == 0 {
-		return
-	}
 	colLengths := buildColLengths(ri.TM)
-	nExpected := len(ri.TM.Columns)
+	nExpected := physicalNatts(ri.TM)
 	buf := make([]byte, ri.PageSize)
 	count := 0
 	base := 0
@@ -2649,12 +3139,7 @@ func (ri *RowIter) streamScanSerial(c *fmtCtx, emit func(string) bool) {
 		for {
 			n, err := readFullPage(f, buf)
 			if err != nil {
-				// v1.2.20（A2）：readFullPage 对短读有告警但不记账，并行侧此前
-				// 连告警都没有。统一为"非 EOF 的读失败计一个坏页"。
-				// break 必须保留：短读后文件偏移已在 EOF，继续读会空转。
-				if err != io.EOF {
-					ri.addBadPage(pageno)
-				}
+				ri.pageReadFailed(seg, pageno, n, buf, err)
 				break
 			}
 			atomic.AddInt64(&ri.ProgressDone, 1) // v1.0.40 --progress
@@ -2681,6 +3166,9 @@ func (ri *RowIter) streamScanSerial(c *fmtCtx, emit func(string) bool) {
 			}
 			pos := int(lay.Upper)
 			special := int(lay.Special)
+			// v1.4.6（十二审 P2-11）：同页多个无 hint 元组只记一次坏页，
+			// 避免 bad_blocks 按元组数虚高。
+			unhintedMarked := false
 			for pos+HEAP_TUPLE_HEADER_SIZE <= special {
 				td := buf[pos:special]
 				tHoff := int(td[22])
@@ -2690,11 +3178,16 @@ func (ri *RowIter) streamScanSerial(c *fmtCtx, emit func(string) bool) {
 					pos += 4
 					continue
 				}
-				if nattrs == 0 || nattrs > 1600 {
+				if (nattrs == 0 && nExpected != 0) || nattrs > 1600 {
 					pos += 4
 					continue
 				}
-				if nExpected > 0 && nattrs != nExpected {
+				if nattrs > nExpected {
+					// v1.4.3（五审 P2）：旧实现要求 nattrs == nExpected，把
+					// ADD COLUMN ... DEFAULT 之前写入的旧行（natts < 目录列数）
+					// 静默跳过——与标准路径 buildRow 的 atthasmissing 补值语义
+					// 不一致（admissionSane 本就允许 NAttrs <= expected）。
+					// 上限仍由 admissionSane/TupleSane 把关，防线性扫描误命中。
 					pos += 4
 					continue
 				}
@@ -2707,12 +3200,18 @@ func (ri *RowIter) streamScanSerial(c *fmtCtx, emit func(string) bool) {
 					pos += 4
 					continue
 				}
-				if infomask&0xFF00 == 0 {
+				// 无 hint 的普通元组在提供 CLOG 时仍可能是已提交/已回滚事务；
+				// 只有完全未启用 CLOG 时才可按既有启发式跳过，避免全 NULL 行丢失。
+				if ri.Clog == nil && infomask&0xFF00 == 0 {
+					if !unhintedMarked {
+						ri.markUnhintedWithoutClog(pageno)
+						unhintedMarked = true
+					}
 					pos += 4
 					continue
 				}
 				tup := ParseTuple(td, ri.PGVersion)
-				if tup == nil || !tup.headerConsistent() {
+				if tup == nil || !tup.admissionSane(nExpected) {
 					pos += 4
 					continue
 				}
@@ -2727,13 +3226,20 @@ func (ri *RowIter) streamScanSerial(c *fmtCtx, emit func(string) bool) {
 						f.Close()
 						return
 					}
+					ri.recordDeletedEmit(row)
 					count++
 					if ri.Limit > 0 && count >= ri.Limit {
 						f.Close()
 						return
 					}
 				}
-				actualSize, overrun := calculateTupleSize(tup, colLengths)
+				// 行内列数小于目录列数（ADD COLUMN 旧行）时按行内布局计算长度，
+				// 多出的目录列不在数据区，不能参与字节消费。
+				calcN := tup.NAttrs
+				if calcN < 0 || calcN > len(colLengths) {
+					calcN = len(colLengths)
+				}
+				actualSize, overrun := calculateTupleSize(tup, colLengths[:calcN])
 				if overrun {
 					// v1.0.64 修复（E-10）：元组越界（本页剩余元组将被跳过）必须记账告警，
 					// 不再静默——bad_pages 会进 report.json，现场可见
@@ -2758,9 +3264,6 @@ func (ri *RowIter) streamScanSerial(c *fmtCtx, emit func(string) bool) {
 // streamStdParallel：标准 ItemId 模式流式输出（worker 池：worker 内解析+转义，页序窗口保序转发；多段文件支持）
 func (ri *RowIter) streamStdParallel(c *fmtCtx, emit func(string) bool) {
 	npages := ri.PageCount()
-	if npages == 0 {
-		return
-	}
 	workers := ri.Parallel
 	if workers < 1 {
 		workers = 1
@@ -2772,6 +3275,10 @@ func (ri *RowIter) streamStdParallel(c *fmtCtx, emit func(string) bool) {
 	results := make(chan pageLinesResult, workers*2)
 	var wg sync.WaitGroup
 	var stop int32
+	defer func() {
+		atomic.StoreInt32(&stop, 1)
+		wg.Wait()
+	}()
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
@@ -2796,6 +3303,17 @@ func (ri *RowIter) streamStdParallel(c *fmtCtx, emit func(string) bool) {
 			for pageno := range jobs {
 				if atomic.LoadInt32(&stop) == 1 {
 					return
+				}
+				if pageno >= npages {
+					if i := pageno - npages; i < len(segTab.ShortTails) {
+						tail := segTab.ShortTails[i]
+						ri.recordShortTail(tail.Path, tail.Page)
+					}
+					pr := pageLinesResult{pageno: pageno}
+					if !sendPageResult(results, pr, &stop) {
+						return
+					}
+					continue
 				}
 				seg, off := segTab.Locate(pageno)
 				if seg != curSeg {
@@ -2858,7 +3376,8 @@ func (ri *RowIter) streamStdParallel(c *fmtCtx, emit func(string) bool) {
 				for _, it := range items {
 					tup := it[1].(*HeapTuple)
 					idx := it[0].(int)
-					row := ri.buildRow(tup, [2]int{pageno, idx})
+					// v1.4.2（审计 P3）：0 基下标 → 1 基 CTID offnum
+					row := ri.buildRow(tup, [2]int{pageno, idx + 1})
 					if row == nil {
 						continue
 					}
@@ -2867,6 +3386,7 @@ func (ri *RowIter) streamStdParallel(c *fmtCtx, emit func(string) bool) {
 						line = c.formatRow(row)
 					}
 					pr.lines = append(pr.lines, line)
+					pr.deleted = append(pr.deleted, ri.deletedOutputRow(row))
 				}
 				if !sendPageResult(results, pr, &stop) {
 					return
@@ -2874,8 +3394,12 @@ func (ri *RowIter) streamStdParallel(c *fmtCtx, emit func(string) bool) {
 			}
 		}()
 	}
+	wg.Add(1)
 	go func() {
-		for pageno := 0; pageno < npages; pageno++ {
+		defer wg.Done()
+		segTab := buildSegPageTableFromPaths(ri, SegFiles(ri.Path), ri.PageSize)
+		jobCount := npages + len(segTab.ShortTails) // 每个残页一个哨兵，只检测/记账，绝不扫描
+		for pageno := 0; pageno < jobCount; pageno++ {
 			if !sendJob(jobs, pageno, &stop) {
 				break
 			}
@@ -2891,7 +3415,7 @@ func (ri *RowIter) streamStdParallel(c *fmtCtx, emit func(string) bool) {
 	// 页（jobs 2w + worker 持有 1w + results 2w），理论有界。此处加超限告警
 	//（once）：超限说明流水线背压被破坏（如有人去掉通道缓冲），提示排查；
 	// 不做丢页降级——保序正确性优先。
-	pending := make(map[int][]string)
+	pending := make(map[int]pageLinesResult)
 	maxPending := ri.Parallel*5 + 64
 	var pendingWarned int32
 	next := 0
@@ -2900,19 +3424,22 @@ func (ri *RowIter) streamStdParallel(c *fmtCtx, emit func(string) bool) {
 		if atomic.LoadInt32(&stop) == 1 {
 			continue
 		}
-		pending[pr.pageno] = pr.lines
+		pending[pr.pageno] = pr
 		if len(pending) > maxPending && atomic.CompareAndSwapInt32(&pendingWarned, 0, 1) {
 			logx.Logf("警告: 页序归并窗口异常膨胀(%d 页，理论上限约 %d 页)，流水线背压可能失效，内存占用会随页数增长", len(pending), maxPending)
 		}
 		for {
-			lines, ok := pending[next]
+			page, ok := pending[next]
 			if !ok {
 				break
 			}
-			for _, line := range lines {
+			for i, line := range page.lines {
 				if !emit(line) {
 					atomic.StoreInt32(&stop, 1)
 					return
+				}
+				if i < len(page.deleted) && page.deleted[i] {
+					atomic.AddInt64(&ri.DeletedOut, 1)
 				}
 				count++
 				if ri.Limit > 0 && count >= ri.Limit {
@@ -2929,11 +3456,8 @@ func (ri *RowIter) streamStdParallel(c *fmtCtx, emit func(string) bool) {
 // streamScanParallel：数据区扫描回退流式输出（worker 池 + 页序窗口转发；多段文件支持）
 func (ri *RowIter) streamScanParallel(c *fmtCtx, emit func(string) bool) {
 	npages := ri.PageCount()
-	if npages == 0 {
-		return
-	}
 	colLengths := buildColLengths(ri.TM)
-	nExpected := len(ri.TM.Columns)
+	nExpected := physicalNatts(ri.TM)
 	workers := ri.Parallel
 	if workers < 1 {
 		workers = 1
@@ -2945,6 +3469,10 @@ func (ri *RowIter) streamScanParallel(c *fmtCtx, emit func(string) bool) {
 	results := make(chan pageLinesResult, workers*2)
 	var wg sync.WaitGroup
 	var stop int32
+	defer func() {
+		atomic.StoreInt32(&stop, 1)
+		wg.Wait()
+	}()
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
@@ -2964,6 +3492,17 @@ func (ri *RowIter) streamScanParallel(c *fmtCtx, emit func(string) bool) {
 			for pageno := range jobs {
 				if atomic.LoadInt32(&stop) == 1 {
 					return
+				}
+				if pageno >= npages {
+					if i := pageno - npages; i < len(segTab.ShortTails) {
+						tail := segTab.ShortTails[i]
+						ri.recordShortTail(tail.Path, tail.Page)
+					}
+					pr := pageLinesResult{pageno: pageno}
+					if !sendPageResult(results, pr, &stop) {
+						return
+					}
+					continue
 				}
 				seg, off := segTab.Locate(pageno)
 				if seg != curSeg {
@@ -3023,6 +3562,8 @@ func (ri *RowIter) streamScanParallel(c *fmtCtx, emit func(string) bool) {
 				if lay != nil {
 					pos := int(lay.Upper)
 					special := int(lay.Special)
+					// v1.4.6（十二审 P2-11）：同页去重，见串行分支。
+					unhintedMarked := false
 					for pos+HEAP_TUPLE_HEADER_SIZE <= special {
 						td := buf[pos:special]
 						tHoff := int(td[22])
@@ -3032,11 +3573,13 @@ func (ri *RowIter) streamScanParallel(c *fmtCtx, emit func(string) bool) {
 							pos += 4
 							continue
 						}
-						if nattrs == 0 || nattrs > 1600 {
+						if (nattrs == 0 && nExpected != 0) || nattrs > 1600 {
 							pos += 4
 							continue
 						}
-						if nExpected > 0 && nattrs != nExpected {
+						if nattrs > nExpected {
+							// v1.4.3（五审 P2）：同串行回退——允许 natts < nExpected
+							// 的 ADD COLUMN 旧行进入 buildRow 补 Missing。
 							pos += 4
 							continue
 						}
@@ -3046,12 +3589,17 @@ func (ri *RowIter) streamScanParallel(c *fmtCtx, emit func(string) bool) {
 							pos += 4
 							continue
 						}
-						if infomask&0xFF00 == 0 {
+						// 有 CLOG 时必须解析无 hint 元组，否则已提交的全 NULL 行会被跳过。
+						if ri.Clog == nil && infomask&0xFF00 == 0 {
+							if !unhintedMarked {
+								ri.markUnhintedWithoutClog(pageno)
+								unhintedMarked = true
+							}
 							pos += 4
 							continue
 						}
 						tup := ParseTuple(td, ri.PGVersion)
-						if tup == nil || !tup.headerConsistent() {
+						if tup == nil || !tup.admissionSane(nExpected) {
 							pos += 4
 							continue
 						}
@@ -3063,8 +3611,14 @@ func (ri *RowIter) streamScanParallel(c *fmtCtx, emit func(string) bool) {
 								line = c.formatRow(row)
 							}
 							pr.lines = append(pr.lines, line)
+							pr.deleted = append(pr.deleted, ri.deletedOutputRow(row))
 						}
-						actualSize, overrun := calculateTupleSize(tup, colLengths)
+						// 同串行回退：按行内列数（NAttrs）截断计算元组字节长度
+						calcN := tup.NAttrs
+						if calcN < 0 || calcN > len(colLengths) {
+							calcN = len(colLengths)
+						}
+						actualSize, overrun := calculateTupleSize(tup, colLengths[:calcN])
 						if overrun {
 							// v1.0.64 修复（E-10）：元组越界记账告警（并行 worker 安全）
 							ri.addBadPage(pageno)
@@ -3084,8 +3638,12 @@ func (ri *RowIter) streamScanParallel(c *fmtCtx, emit func(string) bool) {
 			}
 		}()
 	}
+	wg.Add(1)
 	go func() {
-		for pageno := 0; pageno < npages; pageno++ {
+		defer wg.Done()
+		segTab := buildSegPageTableFromPaths(ri, SegFiles(ri.Path), ri.PageSize)
+		jobCount := npages + len(segTab.ShortTails) // 每个残页一个哨兵，只检测/记账，绝不扫描
+		for pageno := 0; pageno < jobCount; pageno++ {
 			if !sendJob(jobs, pageno, &stop) {
 				break
 			}
@@ -3097,7 +3655,7 @@ func (ri *RowIter) streamScanParallel(c *fmtCtx, emit func(string) bool) {
 		close(results)
 	}()
 	// v1.0.56（R2）同上：归并窗口有界性告警
-	pending := make(map[int][]string)
+	pending := make(map[int]pageLinesResult)
 	maxPending := ri.Parallel*5 + 64
 	var pendingWarned int32
 	next := 0
@@ -3106,19 +3664,22 @@ func (ri *RowIter) streamScanParallel(c *fmtCtx, emit func(string) bool) {
 		if atomic.LoadInt32(&stop) == 1 {
 			continue
 		}
-		pending[pr.pageno] = pr.lines
+		pending[pr.pageno] = pr
 		if len(pending) > maxPending && atomic.CompareAndSwapInt32(&pendingWarned, 0, 1) {
 			logx.Logf("警告: 页序归并窗口异常膨胀(%d 页，理论上限约 %d 页)，流水线背压可能失效，内存占用会随页数增长", len(pending), maxPending)
 		}
 		for {
-			lines, ok := pending[next]
+			page, ok := pending[next]
 			if !ok {
 				break
 			}
-			for _, line := range lines {
+			for i, line := range page.lines {
 				if !emit(line) {
 					atomic.StoreInt32(&stop, 1)
 					return
+				}
+				if i < len(page.deleted) && page.deleted[i] {
+					atomic.AddInt64(&ri.DeletedOut, 1)
 				}
 				count++
 				if ri.Limit > 0 && count >= ri.Limit {
@@ -3141,8 +3702,8 @@ func (ri *RowIter) StreamFormatted(c *fmtCtx) chan string {
 			out <- line
 			return true
 		}
-		found, hasValid := ri.probeStandard()
-		if found && hasValid {
+		found, _ := ri.probeStandard()
+		if found {
 			if ri.Parallel > 1 {
 				ri.streamStdParallel(c, emit)
 			} else {
@@ -3172,8 +3733,8 @@ func (ri *RowIter) CountRows() int {
 		n++
 		return true
 	}
-	found, hasValid := ri.probeStandard()
-	if found && hasValid {
+	found, _ := ri.probeStandard()
+	if found {
 		if ri.Parallel > 1 {
 			ri.streamStdParallel(nil, emit)
 		} else {
@@ -3250,6 +3811,12 @@ func sqlQuote(value string, col *ColumnDef) string {
 	}
 	if col != nil && noQuoteOIDs[col.TypeOID] {
 		if value == "NaN" || value == "Infinity" || value == "-Infinity" {
+			return datatype.SQLStringLiteral(value)
+		}
+		// v1.4.4（九审 P2）：损坏/短 datum 的 \x hex 兜底值不能裸输出——int/oid/
+		// float/numeric 列的裸 \x… 是非法 SQL，会令整条 INSERT 语法错误而丢行。
+		// 按字符串字面量输出（该值回灌仍会失败但已告警，不波及整条语句的语法）。
+		if strings.HasPrefix(value, "\\x") {
 			return datatype.SQLStringLiteral(value)
 		}
 		return value
@@ -3365,7 +3932,7 @@ func ToSQL(ri *RowIter, completeInsert bool, fields []string) chan string {
 // rowCount 非空时累计实际数据行数（报告用；多值合并后语句数≠行数）。
 func ToSQLBatch(ri *RowIter, completeInsert bool, fields []string, batchN int, rowCount *int64) chan string {
 	c := buildFmtCtx(ri.TM, fmtSQL, completeInsert, fields, ",")
-	c.batch = true
+	c.batch = !c.defaults
 	out := make(chan string, 16)
 	go func() {
 		defer close(out)
@@ -3383,6 +3950,10 @@ func ToSQLBatch(ri *RowIter, completeInsert bool, fields []string, batchN int, r
 			}
 			if rowCount != nil {
 				atomic.AddInt64(rowCount, 1)
+			}
+			if c.defaults {
+				out <- line
+				return true
 			}
 			// v1.2.11 修复（BUG-1）：此处只认 "-- DELETED" 前缀，而 delMark 自
 			// v1.2.2 起还有 "-- SUSPECTED_DELETED"（hint 缺失的疑似删除行）。
@@ -3405,8 +3976,8 @@ func ToSQLBatch(ri *RowIter, completeInsert bool, fields []string, batchN int, r
 			}
 			return true
 		}
-		found, hasValid := ri.probeStandard()
-		if found && hasValid {
+		found, _ := ri.probeStandard()
+		if found {
 			if ri.Parallel > 1 {
 				ri.streamStdParallel(c, emit)
 			} else {

@@ -45,8 +45,10 @@ func TestV1051DefaultDeparse(t *testing.T) {
 			`'ab''c'`},
 		{"bool", `{CONST :consttype 16 :consttypmod -1 :constcollid 0 :constlen 1 :constbyval true :constisnull false :location -1 :constvalue 1 [ 1 0 0 0 0 0 0 0 ]}`,
 			"TRUE"},
+		// v1.4.2（审计 P1-5）：不再因参数是数字字面量而删除数值 cast——
+		// `1::float8/2::float8` 被透传成 `1/2` 会变成整数除法。
 		{"float8(numeric 转型)", `{FUNCEXPR :funcid 1746 :funcresulttype 701 :funcretset false :funcvariadic false :funcformat 2 :funccollid 0 :inputcollid 0 :args ({CONST :consttype 1700 :consttypmod -1 :constcollid 0 :constlen -1 :constbyval false :constisnull false :location -1 :constvalue 10 [ 40 0 0 0 -128 -128 2 0 -120 19 ]}) :location -1}`,
-			"2.5"},
+			"CAST(2.5 AS float8)"},
 	}
 	for _, c := range cases {
 		got := DeparseNodeTree(c.tree, opMap, procMap, nil)
@@ -82,7 +84,7 @@ func TestV1051IndexDeparse(t *testing.T) {
 
 	// idx_partial：纯列键 + numeric 比较谓词
 	pred := `{OPEXPR :opno 1756 :opfuncid 1720 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({VAR :varno 1 :varattno 3 :vartype 1700 :vartypmod 655366 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varnosyn 1 :varattnosyn 3 :location -1} {FUNCEXPR :funcid 1740 :funcresulttype 1700 :funcretset false :funcvariadic false :funcformat 2 :funccollid 0 :inputcollid 0 :args ({CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :constisnull false :location -1 :constvalue 4 [ 100 0 0 0 0 0 0 0 ]}) :location -1}) :location -1}`
-	if got := DeparseNodeTree(pred, opMap, procMap, varAt); got != "\"amt\" > 100" {
+	if got := DeparseNodeTree(pred, opMap, procMap, varAt); got != "\"amt\" > CAST(100 AS numeric)" {
 		t.Errorf("[idx_partial] got %q", got)
 	}
 

@@ -26,7 +26,25 @@ import (
 	"sync/atomic"
 )
 
-func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.TableMeta) error {
+func resolveTableVersion(o *config.Options, tm *engine.TableMeta) (int, bool) {
+	if tm.PgVersion != 0 {
+		return tm.PgVersion, tm.IsKB
+	}
+	probeRoots := []string{o.Datadir}
+	if o.DataFile != "" {
+		if alt := filepath.Dir(filepath.Dir(o.DataFile)); alt != o.Datadir {
+			probeRoots = append(probeRoots, alt)
+		}
+	}
+	for _, root := range probeRoots {
+		if version := catalog.DetectPgVersion(root); version != 0 {
+			return version, catalog.IsKingbaseDatadir(root)
+		}
+	}
+	return 12, false
+}
+
+func exportOneTable(o *config.Options, tm *engine.TableMeta, parents []*engine.TableMeta, collectDecodeWarnings bool) error {
 	// ---- 定位表文件（支持目录 + --table-name）----
 	tablePath := o.DataFile
 	dbDir := resolveDbDir(o)
@@ -130,7 +148,13 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 	// ---- 页大小 ----
 	ps := o.PageSize
 	if ps == 0 {
-		ps = engine.ProbePageSize(tablePath)
+		// v1.4.3（回归 N-PG12-8K 实测）：--datadir + --db-oid 目录模式下分区父表
+		// （relkind='p'，无数据文件）的 tablePath 停在库目录。对目录做页大小探测会
+		// 报「不是普通文件」并被记入 sys_catalog_io_error，最终把 verdict 拉成
+		// fail、整个导出退出 1。只有 regular file 才探测。
+		if fi, err := os.Stat(tablePath); err == nil && fi.Mode().IsRegular() {
+			ps = engine.ProbePageSize(tablePath)
+		}
 	}
 	if ps == 0 {
 		// v1.0.52：分区父表（relkind='p'）无独立数据文件，页大小仅占位
@@ -193,6 +217,9 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 			}
 		}
 	}
+	// v1.4.2（审计 P1-1）：登记本表实际读取的源文件，供报告路径守卫比对，
+	// 避免 --report-file 指向 heap/TOAST/续段文件时被 JSON 截断。
+	registerExportSources(tablePath, toastPath, o.DataFile)
 	// v1.2.25：verbose 打印最终解析结果（表空间/重定位排查高频需要）
 	if o.Verbose && tm != nil {
 		logx.Logf("数据文件解析: 主表 relfilenode=%d tablespace=%d path=%s | TOAST relfilenode=%d(relid=%d) path=%s",
@@ -203,40 +230,93 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 	// 且 pgVersion 是"0 才重试"、isKB 是"false 才重试"，两者口径不对称（cwd 探到版本
 	// 后不再看 --datadir）。改为候选根序列逐个探测，以 DetectPgVersion 成功为锚点、
 	// 同源确定 isKB —— 避免出现 ver 来自 PG 根、isKB 来自金仓根的混搭组合。
-	var probeRoots []string
-	if o.Datadir != "" {
-		probeRoots = append(probeRoots, o.Datadir)
-	}
-	if o.DataFile != "" {
-		if alt := filepath.Dir(filepath.Dir(o.DataFile)); alt != o.Datadir {
-			probeRoots = append(probeRoots, alt)
-		}
-	}
-	pgVersion := 0
-	isKB := false
-	for _, r := range probeRoots {
-		if v := catalog.DetectPgVersion(r); v != 0 {
-			pgVersion, isKB = v, catalog.IsKingbaseDatadir(r)
-			break
-		}
-	}
-	if pgVersion == 0 {
-		pgVersion = 12
-	}
-	tm.IsKB = isKB
-	// 方案 C：目录动态类型解码器（覆盖 --catalog-json 路径，v1.0.16）
-	if dbDir := resolveDbDir(o); dbDir != "" {
+	pgVersion, isKB := resolveTableVersion(o, tm)
+	tm.PgVersion, tm.IsKB = pgVersion, isKB
+	// 方案 C：目录动态类型解码器（v1.0.16）。
+	// v1.4.3（三审 M2）：--catalog-json 已由 LoadMetaJSON 安装完整类型/reg* 映射，
+	// 不能再执行目录扫描——目录缺 1247/不可读时 ScanDynamic 返回空 TypeDefs，
+	// RebuildDynamicDecoders 会把 meta 解码器清空，域/复合列退化成 \x 且 rc=0。
+	if dbDir := resolveDbDir(o); dbDir != "" && o.CatalogJSON == "" {
 		datatype.InitDynamicDecodersOnce(dbDir, pgVersion, isKB)
 	}
 
-	// ---- 幽灵列截断 ----
-	// 金仓 ALTER 残留 att 行（attnum 超出数据行实际列数）时，按数据行最大列数截断列集，
-	// 使导出的列与数据库可见列一致（避免 CSV 列数不匹配导致 COPY 失败、行解析错位丢行）。
-	if !o.DDL || o.SQL || o.Data || o.Count {
-		if maxn := engine.MaxRowNatts(tablePath, ps, isKB); maxn > 0 && maxn < len(tm.Columns) {
+	// v1.0.39 TDE：构造页解密器（--enckey / --wallet-password）
+	// v1.0.56 修复（P3-G11）：本块原在输出文件 os.Create 之后——错密钥时旧版
+	// 先把上一次的正确导出文件截断为空再报错退出，用户损失既有成果。
+	// 校验只读 tablePath/ps，提前到建文件之前执行。
+	// v1.2.25：主表与 TOAST 可能使用不同密钥（TOAST 逐关系随机），分别构造。
+	dec, toastDec, buildErr := paid.BuildPaidDecryptorsChecked(o, tm, resolveDbDir(o), tablePath)
+	if buildErr != nil {
+		return fmt.Errorf("TDE 解密器构建失败: %w", buildErr)
+	}
+	if dec != nil {
+		if err := dec.Init(); err != nil {
+			return fmt.Errorf("表 %s 解密初始化失败: %w（已提供加密配置，拒绝按明文导出乱码数据；请核对 --enckey/--wallet-dir/--wallet-password）", tm.FullName(), err)
+		} else if verr := paid.VerifyDecryptorKey(dec, tablePath, ps, len(tm.Columns)); verr != nil {
+			// v1.0.46 修复：错密钥不再静默输出乱码行（旧行为：解出 2 行垃圾数据、exit=0）
+			// v1.2.2（BUG-6）：密钥"无法验证"（空表/全删表，无行指针）不是错密钥，
+			// 降级为告警继续导出；只有「确有行指针但无合法元组」才是真错密钥。
+			if errors.Is(verr, paid.ErrKeyUnverified) {
+				logx.Logf("警告: %v", verr)
+			} else {
+				return verr
+			}
+		}
+	} else if o.EncKey != "" || o.WalletPassword != "" || o.WalletDir != "" ||
+		hasRelationKeyMetadata(tablePath) || hasRelationKeyMetadata(toastPath) {
+		return fmt.Errorf("TDE 解密器未能初始化，拒绝按明文继续解析")
+	}
+	toastKeyUnavailable := dec != nil && toastDec == nil && (tm.ToastRelFile != 0 || tm.ToastRelID != 0)
+	if toastKeyUnavailable && !o.Count && (o.SQL || o.Data || o.TextFormat || o.Deleted || o.OnlyDeleted) {
+		probe := &engine.RowIter{
+			TM: tm, IncludeDel: o.Deleted || o.OnlyDeleted, OnlyDeleted: o.OnlyDeleted,
+			PageSize: ps, PGVersion: pgVersion, IsKB: isKB, Path: tablePath,
+			Decryptor: dec, Clog: clogReaderFor(o),
+			Toast: &engine.ToastFile{ToastRelID: tm.ToastRelID, RequireDecryptor: true},
+		}
+		if probe.HasExternalToast() {
+			return fmt.Errorf("TDE TOAST 关系密钥缺失，拒绝继续导出（主表存在外置列，缺少对应 TOAST 密钥会丢失数据）")
+		}
+	}
+	if toastDec != nil {
+		if err := toastDec.Init(); err != nil {
+			return fmt.Errorf("表 %s TOAST 解密初始化失败: %w（拒绝导出 NULL 外置列）", tm.FullName(), err)
+		}
+		if toastPath != "" {
+			toastLayout := []datatype.ColLen{
+				{AttLen: 4, AttAlign: "i"},
+				{AttLen: 4, AttAlign: "i"},
+				{AttLen: 0, IsVarlena: true, AttAlign: "i"},
+			}
+			if verr := paid.VerifyDecryptorKeyWithLayout(toastDec, toastPath, engine.ProbePageSize(toastPath), len(toastLayout), toastLayout); verr != nil {
+				if errors.Is(verr, paid.ErrKeyUnverified) {
+					logx.Logf("警告: 表 %s TOAST 密钥校验未取得足够证据: %v", tm.FullName(), verr)
+				} else {
+					return fmt.Errorf("表 %s TOAST 密钥校验失败: %w", tm.FullName(), verr)
+				}
+			}
+		}
+	}
+	// 主表无解密器时 TOAST 也不应单独解密（同一关系的一致性），保持 v1.2.24 语义
+	if dec == nil {
+		toastDec = nil
+	}
+
+	// 幽灵列截断必须先完成页解密；无可靠行头证据时保留目录列定义。
+	// v1.4.4（八审 P1·Docker 实库）：仅当 catalog 未取到权威 relnatts（RelNatts<=0）
+	// 时才按数据行最大 natts 截断。relnatts>0 时 catalog.ScanDynamic 已按权威列数过滤
+	// 金仓 ALTER 残留幽灵 att 行，此处再按行截断会误删真实的 ADD COLUMN 可空尾列
+	// （无默认、旧行不重写 → 行内 natts 天然 < 目录列数，Docker 实证 note 列整列丢失）。
+	if tm.RelNatts <= 0 && (!o.DDL || o.SQL || o.Data || o.Count) && (dec != nil || !hasRelationKeyMetadata(tablePath)) {
+		maxn, reliable := engine.MaxRowNattsChecked(tablePath, ps, isKB, dec)
+		if reliable && maxn > 0 && maxn < len(tm.Columns) {
 			kept := make([]engine.ColumnDef, 0, maxn)
+			// v1.4.3（四审 P1）：PG11+ atthasmissing 列的行内列号可能 > maxn——旧行
+			// natts 小于目录列数正是 ADD COLUMN ... DEFAULT 的结果。这些列的值由
+			// attmissingval 快照补齐（buildRow），必须保留；否则丢列，NOT NULL 列
+			// 回灌时 INSERT 列数不匹配直接失败。
 			for _, c := range tm.Columns {
-				if c.AttNum <= maxn {
+				if c.AttNum <= maxn || len(c.Missing) > 0 {
 					kept = append(kept, c)
 				}
 			}
@@ -249,41 +329,27 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 		}
 	}
 
-	// v1.0.39 TDE：构造页解密器（--enckey / --wallet-password）
-	// v1.0.56 修复（P3-G11）：本块原在输出文件 os.Create 之后——错密钥时旧版
-	// 先把上一次的正确导出文件截断为空再报错退出，用户损失既有成果。
-	// 校验只读 tablePath/ps，提前到建文件之前执行。
-	// v1.2.25：主表与 TOAST 可能使用不同密钥（TOAST 逐关系随机），分别构造。
-	dec, toastDec := paid.BuildPaidDecryptors(o, tm, resolveDbDir(o), tablePath)
-	if dec != nil {
-		if err := dec.Init(); err != nil {
-			logx.Logf("警告: 表解密初始化失败: %v（按明文继续，可能导出乱码/0 行）", err)
-			dec, toastDec = nil, nil
-		} else if verr := paid.VerifyDecryptorKey(dec, tablePath, ps, len(tm.Columns)); verr != nil {
-			// v1.0.46 修复：错密钥不再静默输出乱码行（旧行为：解出 2 行垃圾数据、exit=0）
-			// v1.2.2（BUG-6）：密钥"无法验证"（空表/全删表，无行指针）不是错密钥，
-			// 降级为告警继续导出；只有「确有行指针但无合法元组」才是真错密钥。
-			if errors.Is(verr, paid.ErrKeyUnverified) {
-				logx.Logf("警告: %v", verr)
-			} else {
-				return verr
-			}
-		}
-	}
-	if toastDec != nil {
-		if err := toastDec.Init(); err != nil {
-			logx.Logf("警告: TOAST 解密初始化失败: %v（外置列可能导出为 NULL）", err)
-			toastDec = nil
-		}
-	}
-	// 主表无解密器时 TOAST 也不应单独解密（同一关系的一致性），保持 v1.2.24 语义
-	if dec == nil {
-		toastDec = nil
-	}
-
 	// ---- 输出 ----
 	var outFile io.Writer = os.Stdout
 	var writer *bufio.Writer
+	// v1.4.2（审计 P2-14）：临时文件句柄与最终化状态（rename 成功才置 true）
+	var outTmpFile *os.File
+	var outTmpName string
+	outFinalized := false
+	outDirect := false // 目标为特殊文件（如 /dev/null），不能走 rename
+	// v1.4.6（十二审 P2-4）：独立 .ddl 延迟到数据扫描成功后再 rename。旧实现
+	// 在建表段就整文件覆盖，后续数据扫描失败会留下「新 DDL + 旧数据」混合代际。
+	var ddlTmpFile *os.File
+	var ddlTmpName string
+	ddlCommitted := false
+	defer func() {
+		if ddlTmpFile != nil {
+			ddlTmpFile.Close()
+		}
+		if ddlTmpName != "" && !ddlCommitted {
+			os.Remove(ddlTmpName)
+		}
+	}()
 	outPath := "" // 文件模式输出路径（报告/导入脚本用，v1.0.38）
 	ddlPath := "" // v1.0.48：DDL 独立文件路径（非空时 DDL 不再写入数据文件）
 	var hashH hash.Hash
@@ -306,11 +372,19 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 	} else if o.DDL && !o.SQL && !o.Count && !o.Deleted && !o.OnlyDeleted {
 		fileType = "ddl" // 纯 DDL 模式独立后缀，避免覆盖同名 .sql
 	}
+	// v1.4.3（六审 C2）：分区父表（relkind='p'）没有自己的数据，恒走 DDL-only
+	// 收尾。要求数据格式时旧实现仍创建只含会话头/注释的空壳 .sql/.csv
+	// （--data 时是空文件），报告却按 Format=ddl 记账，通配导入还会执行
+	// 无意义文件。现改为不创建数据文件：有 --ddl 时唯一产物是其 .ddl，
+	// 无 --ddl 时无文件、报告 File 留空（import_all.sh 跳过 File=="" 条目）。
+	suppressDataFile := o.Output != "" && tm.RelKind == "p" &&
+		(o.SQL || o.Data || o.Count || o.Deleted || o.OnlyDeleted)
 	if o.Output != "" {
 		// 对齐 Python _resolve_output_path：
 		//   目录或以 / 结尾 → 目录/schema.table.ext；带扩展名 → 完整路径；否则 → 前缀 + .ext
-		outPath = resolveOutputPath(o.Output, tm, fileType)
-		ensureOutDir(outPath)
+		if !suppressDataFile {
+			outPath = resolveOutputPath(o.Output, tm, fileType)
+		}
 		// v1.0.48（P3）：--ddl 与其它输出同时开启时，DDL 独立成 .ddl 文件，
 		// 数据文件（.sql/.csv/.txt）保持纯净。原实现把 DDL 拼在数据文件头部，
 		// CSV 模式下直接产生非法文件（psql 执行报 `syntax error at or near "id"`）。
@@ -320,32 +394,138 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 				ddlPath = ddlOutputPath(outPath)
 				logx.Logf("警告: -o 路径 %s 与 DDL 文件冲突，DDL 改输出到 %s", outPath, ddlPath)
 			}
+		}
+		// 所有目标先过源保护，再创建父目录或临时文件，避免失败时已改动源目录。
+		if outPath != "" {
+			if err := guardOutputAgainstSource(outPath, tablePath, toastPath, o.DataFile, o.Datadir, o.CatalogJSON, resolveClusterRoot(o)); err != nil {
+				return err
+			}
+		}
+		if ddlPath != "" {
+			if err := guardOutputAgainstSource(ddlPath, tablePath, toastPath, o.DataFile, o.Datadir, o.CatalogJSON, resolveClusterRoot(o)); err != nil {
+				return err
+			}
+		}
+		if outPath != "" {
+			ensureOutDir(outPath)
+			registerExportOutput(outPath)
+		}
+		if ddlPath != "" {
 			ensureOutDir(ddlPath)
+			registerExportOutput(ddlPath)
 		}
-		// v1.0.59 修复（P0-3）：-o 指向源堆文件（或其符号链接）时先截断源库
-		// 再导出 0 行，属不可逆证据破坏，SameFile 命中即拒绝
-		if err := guardOutputAgainstSource(outPath, tablePath, toastPath, o.DataFile); err != nil {
-			return err
+		// v1.4.2 修复（审计 P2-14）：先写同目录临时文件，成功后 rename。
+		// 旧实现 os.Create 直接截断目标文件，后续失败会留下未标记的部分文件，
+		// 且原有正确产物也无法恢复。
+		if outPath != "" {
+			var f *os.File
+			var tmpName string
+			var err error
+			if outputIsSpecial(outPath) {
+				// /dev/null 等特殊文件：直接打开写，绝不能在同目录建临时文件再 rename
+				// （否则会用普通文件替换设备节点）。
+				f, err = os.OpenFile(outPath, os.O_WRONLY, 0644)
+				outDirect = true
+			} else {
+				f, tmpName, err = createOutputTemp(outPath)
+			}
+			if err != nil {
+				return fmt.Errorf("无法创建输出文件: " + err.Error())
+			}
+			outTmpFile, outTmpName = f, tmpName
+			defer func() {
+				if outTmpFile != nil {
+					outTmpFile.Close()
+				}
+				if !outFinalized {
+					os.Remove(outTmpName)
+				}
+			}()
+			if hashH != nil {
+				outFile = io.MultiWriter(f, hashH)
+			} else {
+				outFile = f
+			}
+			if o.Verbose {
+				logx.Logf("输出到: %s", outPath)
+			}
 		}
-		f, err := os.Create(outPath)
-		if err != nil {
-			return fmt.Errorf("无法创建输出文件: " + err.Error())
-		}
-		defer f.Close()
-		if hashH != nil {
-			outFile = io.MultiWriter(f, hashH)
-		} else {
-			outFile = f
-		}
-		if o.Verbose {
-			logx.Logf("输出到: %s", outPath)
-		}
-	} else if hashH != nil {
+	} else if o.Output == "" && hashH != nil {
 		logx.Logf("--checksum 仅对文件输出生效（无 -o 时忽略）")
 		hashH = nil
 	}
-	writer = bufio.NewWriterSize(outFile, 1<<20)
+	if suppressDataFile && ddlPath == "" && hashH != nil {
+		// 无任何文件产物时不能留下空数据流的哈希（md5 of empty）当校验和。
+		hashH = nil
+	}
+	if outPath == "" && o.Output != "" {
+		// 分区父表 + -o + 无 --ddl：没有数据文件可写，会话头/注释直接丢弃，
+		// 不能漏到终端（-o 模式本应静默写文件）。
+		writer = bufio.NewWriter(io.Discard)
+	} else {
+		writer = bufio.NewWriterSize(outFile, 1<<20)
+	}
 	defer writer.Flush()
+	// finalizeOutput：flush → fsync → close → rename。成功返回 nil 并把
+	// outFinalized 置 true（defer 不再删除临时文件）。
+	finalizeOutput := func() error {
+		if outTmpFile == nil {
+			return nil
+		}
+		if err := writer.Flush(); err != nil {
+			return err
+		}
+		if outDirect {
+			outFinalized = true
+			return nil
+		}
+		if err := outTmpFile.Sync(); err != nil {
+			return err
+		}
+		if err := outTmpFile.Close(); err != nil {
+			return err
+		}
+		outTmpFile = nil
+		finalMode := os.FileMode(0644)
+		if fi, err := os.Stat(outPath); err == nil && fi.Mode().IsRegular() {
+			finalMode = fi.Mode().Perm()
+		}
+		if err := os.Chmod(outTmpName, finalMode); err != nil {
+			return err
+		}
+		if err := os.Rename(outTmpName, outPath); err != nil {
+			return err
+		}
+		outFinalized = true
+		return nil
+	}
+	// commitDDL：落定延迟写入的 .ddl（fsync → close → chmod → rename）。
+	commitDDL := func() error {
+		if ddlTmpName == "" {
+			return nil
+		}
+		if ddlTmpFile != nil {
+			if err := ddlTmpFile.Sync(); err != nil {
+				return err
+			}
+			if err := ddlTmpFile.Close(); err != nil {
+				return err
+			}
+			ddlTmpFile = nil
+		}
+		finalMode := os.FileMode(0644)
+		if fi, err := os.Stat(ddlPath); err == nil && fi.Mode().IsRegular() {
+			finalMode = fi.Mode().Perm()
+		}
+		if err := os.Chmod(ddlTmpName, finalMode); err != nil {
+			return err
+		}
+		if err := os.Rename(ddlTmpName, ddlPath); err != nil {
+			return err
+		}
+		ddlCommitted = true
+		return nil
+	}
 	// v1.0.52：分区父表（relkind='p'）无独立数据文件 → 强制按 DDL-only 收尾。
 	// 不改动共享 o（批量 --jobs 并发下多个表共用 o），用局部布尔参与后续判定。
 	isPartParent := tm.RelKind == "p"
@@ -388,8 +568,16 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 		var dsb strings.Builder
 		// v1.0.54 修复 C1：分区子表的 DDL 是 PARTITION OF 挂靠语句，父表必须先建。
 		// 单表模式指定分区父表时，父表 DDL 在此前置输出（批量模式由任务集纳入）。
-		if parent != nil && parent.RelKind == "p" {
-			dsb.WriteString("-- 分区父表（子表 PARTITION OF 依赖，v1.0.54 自动补出）\n")
+		// v1.4.1：单叶多级分区需按深度升序补出【全部】祖先父表 DDL。旧实现只补一个
+		// parent（根），当拓扑为 年(p)→月(p)→日(r) 且仅 1 叶时，叶子的
+		// PARTITION OF <月> 缺 <月> 的 DDL，空库回灌报 relation "月" does not exist。
+		if len(parents) > 0 {
+			dsb.WriteString("-- 分区父表（子表 PARTITION OF 依赖，v1.4.1 自动补出）\n")
+		}
+		for _, parent := range parents {
+			if parent == nil || parent.RelKind != "p" {
+				continue
+			}
 			dsb.WriteString(generateDDL(parent) + "\n")
 			if dbDir := resolveDbDir(o); dbDir != "" {
 				if pstmts, _, _ := catalog.BuildDdlStatements(dbDir, parent, pgVersion, isKB); len(pstmts) > 0 {
@@ -406,6 +594,7 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 				// v1.0.44 P2-4：目录缺失不再静默，给出 DDL 扩展不完整提示
 				logx.Logf("警告: %s", ddlWarn)
 			}
+			registerCheckSkip(tm, ddlWarn)
 			for _, s := range ddlStmts {
 				dsb.WriteString(s + "\n")
 			}
@@ -413,13 +602,27 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 		if ddlPath != "" {
 			// v1.0.48：DDL 独立成文件，数据文件不再掺杂建表语句
 			// v1.0.59 修复（P0-3）：DDL 文件同样不得指向源数据文件
-			if err := guardOutputAgainstSource(ddlPath, tablePath, toastPath, o.DataFile); err != nil {
+			if err := guardOutputAgainstSource(ddlPath, tablePath, toastPath, o.DataFile, o.Datadir, o.CatalogJSON, resolveClusterRoot(o)); err != nil {
 				return err
 			}
 			// v1.0.62（P3）：独立 .ddl 文件同样需要钉住会话编码与字符串语义
+			// v1.4.6（十二审 P2-4）：写临时文件，成功路径统一由 commitDDL 落定
 			ddlBody := sqlSessionHeader() + dsb.String()
-			if err := os.WriteFile(ddlPath, []byte(ddlBody), 0644); err != nil {
-				return fmt.Errorf("无法创建 DDL 输出文件: " + err.Error())
+			if outputIsSpecial(ddlPath) {
+				if err := writeFileAtomic(ddlPath, []byte(ddlBody), 0644); err != nil {
+					return fmt.Errorf("无法创建 DDL 输出文件: " + err.Error())
+				}
+			} else {
+				f, tname, terr := createOutputTemp(ddlPath)
+				if terr != nil {
+					return fmt.Errorf("无法创建 DDL 输出文件: " + terr.Error())
+				}
+				if _, werr := f.WriteString(ddlBody); werr != nil {
+					f.Close()
+					os.Remove(tname)
+					return fmt.Errorf("无法写入 DDL 输出文件: " + werr.Error())
+				}
+				ddlTmpFile, ddlTmpName = f, tname
 			}
 			// v1.0.64 修复（E-14）：纯 DDL 模式下数据文件只有两行 SET 头，旧实现
 			// --checksum 哈希的正是这两行——报告里的校验和与 DDL 内容无关（假值）。
@@ -444,7 +647,7 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 		}
 		// v1.0.54：直接点名分区子表导出时父表 DDL 不在本次输出内，回灌必失败 → 明确提示
 		// 批量导出（含单表展开后的批量路径）里父表 DDL 已由任务集带出，不再提示。
-		if parent == nil && tm.PartParent != 0 && tm.PartParentQual != "" && !batchExportActive {
+		if len(parents) == 0 && tm.PartParent != 0 && tm.PartParentQual != "" && !batchExportActive {
 			logx.Logf("提示: %s 是分区子表，其 DDL 为 PARTITION OF %s，回灌前需先建父表（可用 --table-name %s 自动带出父表 DDL）",
 				tm.FullName(), tm.PartParentQual, tm.PartParentQual)
 		}
@@ -456,21 +659,42 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 		if writeErr != nil {
 			return fmt.Errorf("写入输出文件失败: %v", writeErr)
 		}
+		if err := finalizeOutput(); err != nil {
+			return fmt.Errorf("写入输出文件失败: %v", err)
+		}
+		if err := commitDDL(); err != nil {
+			return fmt.Errorf("写入 DDL 输出文件失败: %v", err)
+		}
+		reportPath, reportFormat := outPath, fileType
+		if ddlPath != "" {
+			reportPath, reportFormat = ddlPath, "ddl"
+		}
+		if isPartParent {
+			// 分区父表即使随 --data/--sql 任务收集，也只产出 DDL；不能把数据格式
+			// 写进报告，否则 import_all.sh 会试图对 DDL 文件执行 \copy。
+			reportFormat = "ddl"
+		}
 		e := integrity.ExportReportEntry{
-			Table: tm.FullName(), Format: fileType, Rows: 0, BadBlocks: 0,
-			File: outPath, Bytes: util.StatSize(outPath),
+			Table: tm.FullName(), Format: reportFormat, Rows: 0, BadBlocks: 0,
+			SQLName: quoteTableName(tm), File: reportPath, Bytes: util.StatSize(reportPath),
 			ElapsedMs: util.NowMs() - startMs, PageSize: ps, Encoding: currentTextEncoding(),
+		}
+		if !isPartParent && ddlPath != "" {
+			e.DDLFile = ddlPath
 		}
 		// v1.0.64 修复（E-14）：优先用 .ddl 实际内容的校验和
 		if ddlChecksum != "" {
 			e.Checksum = ddlChecksum
+			e.DDLChecksum = ddlChecksum
 		} else {
 			e.Checksum = hashSum(o, hashH)
 		}
 		fillEvidence(&e, tm, o, tablePath, ps, dbDir, nil)
 		reportSink.add(e)
 		if o.ImportScript != "none" && outPath != "" && !isPartParent {
-			makeImportScript(o, tm, outPath, fileType, nil, "")
+			if err := makeImportScript(o, tm, outPath, fileType, nil, ""); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -506,15 +730,17 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 	// v1.0.56 修复（P3-G16）：--count 只统计行数、不解码字段值，外置 TOAST
 	// 不参与计数。旧版在 count 分支之前无条件构建 TOAST 索引（大 TOAST 数十
 	// GB 白扫一遍），count 模式直接跳过。
-	if toastPath != "" && !o.Count {
+	if toastPath != "" && !o.Count && !toastKeyUnavailable {
 		tf := &engine.ToastFile{
-			Path:      toastPath,
-			PageSize:  ps,
-			PageCache: map[int]map[int][]byte{},
-			CacheMax:  64,
-			PgVersion: pgVersion,
-			IsKB:      isKB,
-			Decryptor: toastDec,
+			ToastRelID:       tm.ToastRelID,
+			Path:             toastPath,
+			PageSize:         ps,
+			PageCache:        map[int]map[int][]byte{},
+			CacheMax:         64,
+			PgVersion:        pgVersion,
+			IsKB:             isKB,
+			Decryptor:        toastDec,
+			RequireDecryptor: dec != nil && toastDec == nil,
 		}
 		if fi, err := os.Stat(toastPath); err == nil && fi.Size() > 0 {
 			tps := engine.ProbePageSize(toastPath)
@@ -531,7 +757,10 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 			logx.Logf("TOAST 索引预建完成: %d 个 valueid, 耗时 %.1fs", len(tf.PosIndex), float64(util.NowMs()-idxStart)/1000.0)
 		}
 		if len(tf.PosIndex) == 0 {
-			if fi, err := os.Stat(toastPath); err == nil && fi.Size() > 8192 {
+			// v1.4.3（六审 B1）：判据从"文件 >8192"扩展为"文件 >8192 或索引
+			// 预建期有解密失败"。旧判据在单页/全失败文件（≤8192B）上不置位
+			// EncIndexEmpty，TDE TOAST 全解不开 → 外置列全 NULL 仍 rc=0。
+			if fi, err := os.Stat(toastPath); err == nil && (fi.Size() > 8192 || tf.ReadErrPages() > 0) {
 				if tf.Decryptor != nil {
 					// v1.2.20：加密表 + TOAST 索引为空是确定性缺陷，不是"没 CHECKPOINT"。
 					// 实测（金仓 V9R1C10）：主表页用 --enckey 可解（元组结构完整），
@@ -554,13 +783,15 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 		// v1.0.44 P2-3：TOAST 文件缺失仍建空索引对象，decodeFields 走缺失计数（toast_missing）
 		// 并保持 SQL 输出 NULL（可导入）；不静默丢失——报告/警告体现。
 		ri.Toast = &engine.ToastFile{
-			Path:      "",
-			PageSize:  ps,
-			PageCache: map[int]map[int][]byte{},
-			CacheMax:  64,
-			PgVersion: pgVersion,
-			IsKB:      isKB,
-			Decryptor: toastDec,
+			ToastRelID:       tm.ToastRelID,
+			Path:             "",
+			PageSize:         ps,
+			PageCache:        map[int]map[int][]byte{},
+			CacheMax:         64,
+			PgVersion:        pgVersion,
+			IsKB:             isKB,
+			Decryptor:        toastDec,
+			RequireDecryptor: dec != nil && toastDec == nil,
 		}
 		if o.Verbose {
 			logx.Logf("警告: TOAST 文件不存在(relfilenode 缺失)，外置列将导出为 NULL 并在报告中计数 toast_missing")
@@ -584,8 +815,17 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 		// 逐叶行刻意**不用** "-- 总行数: " 前缀：合计行（run.go）要保留这个前缀，
 		// 这样用户既有的 `grep '总行数: *[0-9]*' | awk '{s+=$1}'` 求和脚本在分区
 		// 父表下仍然得到正确答案（只命中合计一行），不会把逐叶数与合计重复累加。
+		//
+		// v1.2.30：审计旗标下标签随口径正名——v1.2.29 及之前 `--count --only-deleted`
+		// 把死行数标成"总行数"（自相矛盾）、`--count --deleted` 无任何拆分披露。
+		// 默认与 --deleted 模式保留 "-- 总行数: " 前缀（既有 grep 求和脚本不受影响），
+		// 拆分放括号内追加。
 		if o.CountTableLabels {
 			write(fmt.Sprintf("-- 分区[%s]: %d\n", tm.FullName(), count))
+		} else if o.OnlyDeleted {
+			write(fmt.Sprintf("-- 已删除行数: %d\n", count))
+		} else if o.Deleted {
+			write(fmt.Sprintf("-- 总行数: %d（含已删除 %d）\n", count, atomic.LoadInt64(&ri.DeletedOut)))
 		} else {
 			write(fmt.Sprintf("-- 总行数: %d\n", count))
 		}
@@ -602,6 +842,12 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 		emitClogSelfCheck(tm.FullName(), ri)
 		if writeErr != nil {
 			return fmt.Errorf("写入输出文件失败: %v", writeErr)
+		}
+		if err := finalizeOutput(); err != nil {
+			return fmt.Errorf("写入输出文件失败: %v", err)
+		}
+		if err := commitDDL(); err != nil {
+			return fmt.Errorf("写入 DDL 输出文件失败: %v", err)
 		}
 		e := integrity.ExportReportEntry{
 			Table: tm.FullName(), Format: "count", Rows: int64(count),
@@ -626,7 +872,7 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 		// v1.0.42：未命中字段给出警告（防笔误静默丢列）
 		known := map[string]bool{}
 		for _, c := range tm.Columns {
-			if !c.Dropped {
+			if !c.Dropped && c.AttGenerated != "v" {
 				known[c.Name] = true
 			}
 		}
@@ -648,6 +894,9 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 		if valid == 0 {
 			return fmt.Errorf("--fields 未命中表 %s 的任何列（请求的 %d 个列全部无效），中止导出；请用 --ddl 查看实际列名", tm.FullName(), len(fields))
 		}
+		// v1.4.2 修复（审计 P1-2）：统一有序投影——数据、CSV 表头、\copy 列清单
+		// 与 import_all.sh 均使用同一序列（用户给定顺序，去重并剔除未知列）。
+		fields = engine.OrderedFields(tm, fields)
 	}
 	nWritten := 0
 	if o.TextFormat {
@@ -706,11 +955,15 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 					// v1.0.44 P2-4：目录缺失不再静默
 					logx.Logf("警告: %s", ddlWarn)
 				}
+				registerCheckSkip(tm, ddlWarn)
 				for _, s := range seqSync {
 					write(s + "\n")
 				}
 			}
 		}
+	}
+	if ri.Toast != nil && atomic.LoadInt64(&ri.Toast.KeyMissingCount) > 0 {
+		return fmt.Errorf("TDE TOAST 关系密钥缺失，拒绝继续导出（主表存在外置列，缺少对应 TOAST 密钥会丢失数据）")
 	}
 	if err := writer.Flush(); err != nil && writeErr == nil {
 		writeErr = err
@@ -718,27 +971,24 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 	if writeErr != nil {
 		return fmt.Errorf("写入输出文件失败: %v", writeErr)
 	}
+	if err := finalizeOutput(); err != nil {
+		return fmt.Errorf("写入输出文件失败: %v", err)
+	}
+	if err := commitDDL(); err != nil {
+		return fmt.Errorf("写入 DDL 输出文件失败: %v", err)
+	}
 	// B12 修复：导出 0 行时探测表数据页是否疑似 TDE 密文，
 	// 消除"无密钥/错密钥导出 0 行、exit=0、零告警"的静默失败
 	engine.WarnIfCipherPages(ri, ps, ri.Decryptor, int64(nWritten))
-	// v1.2.4：\x 退化静默兜底告警（BUG-13 同类风险扫描结论 §5-1）。
-	// 单表导出即汇总打印；多表批量时按累计计数在每表后提示（DefaultHitSummary 自清零）。
-	if s := datatype.DefaultHitSummary(); s != "" {
-		logx.Logf("%s", s)
-	}
-	// v1.2.6（P2）：\"char\" 高位字节 CSV/text 不可转义告警（机制同上）。
-	if s := datatype.CharHighByteSummary(); s != "" {
-		logx.Logf("%s", s)
-	}
-	// v1.2.9：类型链超限（域链 ≥32 跳 / 容器嵌套 >8 层）无法判定是否含
-	// "char" 容器 —— 单列告警，对应列可能漏改写（旧版此处完全静默）。
-	if s := datatype.TypeChainUnresolvedSummary(); s != "" {
-		logx.Logf("%s", s)
-	}
-	// v1.2.11（BUG-2）：定长值原始字节长度不足（目录与数据不匹配 / 页损坏）。
-	// 旧版此处是直接 panic（越界），现降级为 \x 原文 + 告警。
-	if s := datatype.ShortDatumSummary(); s != "" {
-		logx.Logf("%s", s)
+	if collectDecodeWarnings {
+		warnings := decodingWarnings(o.Jobs > 1)
+		for _, warning := range warnings {
+			logx.Logf("%s", warning)
+		}
+		if len(warnings) > 0 {
+			integrity.AddSkip(integrity.SkipEntry{Table: tm.FullName(), Schema: tm.Schema, RelKind: tm.RelKind,
+				Reason: "value_decode_degraded", Detail: strings.Join(warnings, "; ")})
+		}
 	}
 	// v1.2.13：列头越界/非法导致部分列降级为 NULL（旧版完全静默，报告仍显示全绿）。
 	truncRows := atomic.LoadInt64(&ri.TruncRows)
@@ -753,27 +1003,26 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 			"——这些行的数据不完整，请核对源数据文件是否损坏/被截断（导出内容不可作为完整取证）",
 			tm.FullName(), truncRows, colName)
 	}
-	// v1.2.13：单字节编码族（LATIN2-10/WIN125x/KOI8/ISO_8859_5-8）遇到该编码
-	// 未定义的字节时回退 U+00XX，必须点名告警（否则又是一次静默近似）。
-	if s := charset.SingleByteUndefSummary(); s != "" {
-		logx.Logf("%s", s)
-	}
-	// v1.2.0：CLOG 复核 / hint 缺失自检结果
+	// CLOG 复核 / hint 缺失自检结果
 	emitClogSelfCheck(tm.FullName(), ri)
 	if o.Verbose {
 		logx.Logf("完成，共输出 %d 行", nWritten)
 	}
 	// v1.0.38 收尾：导入辅助脚本 + 报告条目
 	if o.ImportScript != "none" && outPath != "" {
-		makeImportScript(o, tm, outPath, fileType, fields, ddlPath)
+		if err := makeImportScript(o, tm, outPath, fileType, fields, ddlPath); err != nil {
+			return err
+		}
 	}
 	e := integrity.ExportReportEntry{
 		Table: tm.FullName(), Format: fileType, Rows: int64(nWritten),
 		BadBlocks: atomic.LoadInt64(&ri.BadCount), BadPages: ri.BadPagesSnapshot(),
 		ToastMissing: ri.ToastMissing(), ToastCorrupt: ri.ToastCorrupt(),
 		TruncRows: truncRows, // v1.2.13：列降级为 NULL 的行数（0 = 完好）
-		File:      outPath, Bytes: util.StatSize(outPath),
-		Checksum: hashSum(o, hashH), ElapsedMs: util.NowMs() - startMs,
+		File:      outPath, DDLFile: ddlPath, SQLName: quoteTableName(tm),
+		Fields: fields, CopyColumns: fields,
+		Bytes:    util.StatSize(outPath),
+		Checksum: hashSum(o, hashH), DDLChecksum: ddlChecksum, ElapsedMs: util.NowMs() - startMs,
 		PageSize: ps, Encoding: currentTextEncoding(),
 	}
 	fillEvidence(&e, tm, o, tablePath, ps, dbDir, ri)
@@ -781,6 +1030,14 @@ func exportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.Tabl
 	// v1.0.53：类型解码覆盖度登记（每表一次，报告聚合为 unknown_types）
 	integrity.CollectTypeCoverage(tm)
 	return nil
+}
+
+func hasRelationKeyMetadata(tablePath string) bool {
+	if tablePath == "" {
+		return false
+	}
+	fi, err := os.Stat(tablePath + "_enc")
+	return err == nil && fi.Mode().IsRegular()
 }
 
 // fillEvidence：为报告条目补齐完整性证据（行数/页数对照 + 表级编码覆盖）。
@@ -822,7 +1079,7 @@ func fillEvidence(e *integrity.ExportReportEntry, tm *engine.TableMeta, o *confi
 		e.SegUnreadTruncated = trunc
 	}
 	ddlOnly := e.Format == "ddl"
-	est, chk := integrity.RowsVerdict(e.Rows, tm.RelTuples, o.Limit > 0, o.Deleted || o.OnlyDeleted, ddlOnly)
+	est, chk := integrity.RowsVerdict(e.Rows, tm.RelTuples, o.Limit > 0 && !o.Count, o.Deleted || o.OnlyDeleted, ddlOnly)
 	e.RowsEstimate = est
 	e.RowsCheck = chk
 	if !ddlOnly {
@@ -856,4 +1113,56 @@ func newHash(o *config.Options) hash.Hash {
 		return md5.New()
 	}
 	return nil
+}
+
+// registerCheckSkip（v1.4.0 六审 N3）：CHECK 约束反解失败时登记 integrity 跳过项，
+// verdict 据此 warn——与分区边界降级同一披露口径，杜绝"表级校验静默消失"。
+// 识别串与 catalog.go 的专项告警文案耦合（追加式 warn，非 collectWarn 首条）。
+func registerCheckSkip(tm *engine.TableMeta, ddlWarn string) {
+	if ddlWarn == "" {
+		return
+	}
+	if strings.Contains(ddlWarn, "CHECK 约束") {
+		integrity.AddSkip(integrity.SkipEntry{
+			Table:   tm.FullName(),
+			Schema:  tm.Schema,
+			RelKind: tm.RelKind,
+			Reason:  "check_constraint_undecoded",
+			Detail:  ddlWarn,
+		})
+	}
+	if strings.Contains(ddlWarn, "外键约束未导出") {
+		integrity.AddSkip(integrity.SkipEntry{Table: tm.FullName(), Schema: tm.Schema, RelKind: tm.RelKind,
+			Reason: "foreign_key_unresolved", Detail: ddlWarn})
+	}
+	if strings.Contains(ddlWarn, "系统目录缺失/不可读") ||
+		strings.Contains(ddlWarn, "属性不可用") || strings.Contains(ddlWarn, "完整属性不可用") {
+		integrity.AddSkip(integrity.SkipEntry{
+			Table:   tm.FullName(),
+			Schema:  tm.Schema,
+			RelKind: tm.RelKind,
+			Reason:  "sys_catalog_io_error",
+			Detail:  ddlWarn,
+		})
+	}
+}
+
+func decodingWarnings(snapshot bool) []string {
+	var out []string
+	if snapshot {
+		for _, warning := range []string{datatype.DefaultHitSnapshot(), datatype.CharHighByteSnapshot(),
+			datatype.TypeChainUnresolvedSnapshot(), datatype.ShortDatumSnapshot(), charset.SingleByteUndefSnapshot(), charset.MultiByteInvalidSnapshot()} {
+			if warning != "" {
+				out = append(out, warning)
+			}
+		}
+		return out
+	}
+	for _, warning := range []string{datatype.DefaultHitSummary(), datatype.CharHighByteSummary(),
+		datatype.TypeChainUnresolvedSummary(), datatype.ShortDatumSummary(), charset.SingleByteUndefSummary(), charset.MultiByteInvalidSummary()} {
+		if warning != "" {
+			out = append(out, warning)
+		}
+	}
+	return out
 }

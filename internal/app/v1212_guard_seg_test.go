@@ -62,6 +62,34 @@ func TestGuardOutputAgainstSourceSegment(t *testing.T) {
 	}
 }
 
+// TestGuardOutputAgainstSourceForkFiles：v1.4.3（五审 P2）回归。
+//
+// 背景：fork 辅助文件（16391_fsm / 16391_vm，PG16+ 还有 16391_init 初始化 fork）
+// 与主段同属一个关系。旧守卫只剥 ".数字" 续段后缀，-o 指向 16391_fsm 不被识别，
+// os.Create(O_TRUNC) 会截断源库辅助文件。
+func TestGuardOutputAgainstSourceForkFiles(t *testing.T) {
+	dir := t.TempDir()
+	rel := filepath.Join(dir, "16391")
+	if err := os.WriteFile(rel, []byte("main"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, suf := range []string{"_fsm", "_vm", "_init"} {
+		if err := os.WriteFile(rel+suf, []byte(suf), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := guardOutputAgainstSource(rel+suf, rel, ""); err == nil {
+			t.Fatalf("期望拒绝 -o 指向源库 %s 辅助文件", suf)
+		}
+	}
+	other := filepath.Join(dir, "16392_fsm")
+	if err := os.WriteFile(other, []byte("o"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := guardOutputAgainstSource(other, rel, ""); err != nil {
+		t.Fatalf("无关表的 _fsm 不得误拒: %v", err)
+	}
+}
+
 // TestGuardOutputAgainstSourceEmptySources：空 sources 不得 panic，且放行。
 func TestGuardOutputAgainstSourceEmptySources(t *testing.T) {
 	dir := t.TempDir()

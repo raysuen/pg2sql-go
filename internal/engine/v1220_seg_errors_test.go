@@ -2,8 +2,24 @@ package engine
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 )
+
+func TestV143ToastResidualPageIsCorruption(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "toast")
+	data := make([]byte, 8192+3)
+	data[8192] = 1
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	tf := &ToastFile{Path: path, PageSize: 8192}
+	tf.BuildIndex(false)
+	if got := tf.CorruptCount; got != 1 {
+		t.Fatalf("nonzero TOAST residual count = %d, want 1", got)
+	}
+}
 
 // v1.2.20：段打开失败机读记账（segments_unreadable）。
 // 验证三点：同路径去重、封顶 50 条后只置 truncated、RowIter/ToastFile 两套收集器一致。

@@ -126,6 +126,24 @@ func applyAutoEncoding(o *config.Options, dbDir string) {
 		}
 	}
 	if enc == "" {
+		// v1.4.3（五审 P1）：目录模式探测失败（只拷了 base/<oid>、global/1262 缺失，
+		// 或 datadir 无 global/）时，旧实现静默按 UTF-8 导出——非 UTF-8 库
+		// （GBK/EUC_CN/Latin1 等）整库乱码且无任何提示。与单文件模式口径对齐，
+		// 至少给出告警让用户可用 --encoding 强制。位置参数是库目录时 DataFile
+		// 保存的就是目录路径，不能只按 DataFile=="" 判定目录模式。
+		isDir := o.DataFile == ""
+		if !isDir {
+			if fi, err := os.Stat(o.DataFile); err == nil && fi.IsDir() {
+				isDir = true
+			}
+		}
+		if isDir && (dbDir != "" || root != "") {
+			where := "数据根目录"
+			if root != "" {
+				where = filepath.Join(root, "global")
+			}
+			logx.Logf("警告: 无法读取库编码声明（%s），默认按 UTF-8 处理；若目标库为 GBK/EUC_CN/Latin1 等编码，导出会乱码，请用 --encoding 强制", where)
+		}
 		return
 	}
 	// v1.0.42：声明非 UTF8 时做字节特征校验（金仓"标 GBK 实存 UTF8"场景自动回退）；

@@ -4,6 +4,7 @@
 package app
 
 import (
+	"pg2sql/internal/catalog"
 	"pg2sql/internal/config"
 	"pg2sql/internal/engine"
 	"pg2sql/internal/logx"
@@ -46,6 +47,11 @@ func clogReaderFor(o *config.Options) *engine.ClogReader {
 		return c
 	}
 	c := engine.NewClogReader(dd)
+	// v1.4.1：CLOG 段大小、每段事务数与 multixact 页密度均随 BLCKSZ（8K/16K/32K）
+	// 变化。构造函数默认 8K，这里用 pg_control 页头探测到的权威页大小覆盖。
+	if dbDir := resolveDbDir(o); dbDir != "" {
+		c.SetPageSize(catalog.ProbeDirPageSize(dbDir))
+	}
 	clogByDir[dd] = c
 
 	if !c.Available() {
@@ -57,6 +63,10 @@ func clogReaderFor(o *config.Options) *engine.ClogReader {
 	}
 
 	if !clogWarned["ok:"+dd] {
+		engine.SetCatalogClogReader(dd, c)
+		if dbDir := resolveDbDir(o); dbDir != "" {
+			engine.SetCatalogClogReader(dbDir, c)
+		}
 		clogWarned["ok:"+dd] = true
 		if nx, err := engine.ReadNextXid(dd); err == nil {
 			logx.Logf("提示: --clog 已启用（%s），当前 nextXid=%d。CLOG 为延迟落盘，"+
@@ -65,8 +75,24 @@ func clogReaderFor(o *config.Options) *engine.ClogReader {
 		} else {
 			logx.Logf("提示: --clog 已启用（%s）。无法读取 nextXid（%v），跳过水位校验", c.Dir(), err)
 		}
+		// v1.3.0（五审项4）：multixact 彻底方案可用性提示
+		if c.MX() != nil && c.MX().Available() {
+			logx.Logf("提示: multixact 成员解析已启用（%s/offsets+members，页大小 %d），"+
+				"含 multixact xmax 的行将按 updater 成员的 CLOG 状态判定存活；members 同为延迟落盘，请一并 CHECKPOINT",
+				c.MX().Name(), c.MX().PageDebugSize())
+		} else {
+			logx.Logf("提示: 未找到 pg_multixact/sys_multixact 目录，multixact xmax 行回退启发式判定（IS_MULTI 且无 LOCK_ONLY 按删处理）")
+		}
 	}
 	return c
+}
+
+func resetCLOGCache() {
+	clogMu.Lock()
+	clogByDir = map[string]*engine.ClogReader{}
+	clogWarned = map[string]bool{}
+	clogMu.Unlock()
+	engine.ClearCatalogClogReaders()
 }
 
 // clogHintRatio：hint 缺失元组占比告警阈值。
@@ -105,6 +131,13 @@ func emitClogSelfCheck(table string, ri *engine.RowIter) {
 		killed := atomicLoad(&ri.ClogKilledTuples)
 		logx.Logf("提示: [%s] CLOG 复核：查询 %d 次（已提交 %d / 已回滚 %d / 不可判 %d），"+
 			"剔除 hint-only 会误导的行 %d 条", table, q, cm, ab, unk, killed)
+		// v1.3.0（五审项4）：multixact 成员解析统计（有 multi 命中时才输出）
+		if mx := ri.Clog.MX(); mx != nil && mx.Available() {
+			if mq, mu, mp, mc, ma, mk := mx.Stats(); mq > 0 {
+				logx.Logf("提示: [%s] multixact 复核：解析 %d 个 multi（纯锁 %d / updater 提交 %d / updater 回滚 %d / updater 不可判 %d / 成员不可解析 %d）",
+					table, mq, mp, mc, ma, mk, mu)
+			}
+		}
 		if unk > 0 {
 			logx.Logf("警告: [%s] 有 %d 个事务在 CLOG 中为 IN_PROGRESS 或不可判，"+
 				"已按活行导出。若数据库在线运行，请先 CHECKPOINT 后重试", table, unk)

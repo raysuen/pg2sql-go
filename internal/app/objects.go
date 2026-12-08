@@ -21,6 +21,9 @@ func exportRoles(o *config.Options) (int64, error) {
 	if dbDir == "" {
 		return 0, fmt.Errorf("--roles 需要数据库目录（位置参数目录或 --datadir+--db-oid）")
 	}
+	// v1.4.1：角色名（pg_authid.rolname）按集群编码存储，需先探测库编码，
+	// 与 exportLargeObjects/exportSchemaObjects 对齐；否则非 UTF-8 集群中文角色名乱码。
+	applyAutoEncoding(o, dbDir)
 	root := integrity.DatadirRoot(dbDir)
 	version := catalog.DetectPgVersion(dbDir)
 	if version == 0 {
@@ -59,7 +62,13 @@ func exportRoles(o *config.Options) (int64, error) {
 	// v1.0.59 修复（P0-2）：o.Output 为具体文件时是数据导出保留路径，
 	// 角色 DDL 一律落到其所在目录下的固定文件名，不再 O_TRUNC 覆盖数据文件
 	if o.Output == "" {
-		os.Stdout.WriteString(body)
+		n, err := os.Stdout.WriteString(body)
+		if err != nil {
+			return 0, fmt.Errorf("写入角色 DDL 到 stdout 失败: %w", err)
+		}
+		if n != len(body) {
+			return 0, fmt.Errorf("写入角色 DDL 到 stdout 失败: %w", io.ErrShortWrite)
+		}
 		reportSink.add(integrity.ExportReportEntry{
 			Table: "pg_catalog.pg_authid", Format: "ddl", Rows: int64(nRoles),
 			File: "", Bytes: int64(len(body)), ElapsedMs: util.NowMs() - startMs,
@@ -68,12 +77,12 @@ func exportRoles(o *config.Options) (int64, error) {
 		return int64(len(body)), nil
 	}
 	outPath := auxOutputPath(o, "roles.ddl")
-	ensureOutDir(outPath)
 	// v1.0.59 修复（P0-3）：输出路径与源数据文件 / 数据保留路径冲突即拒绝
-	if err := guardOutputAgainstSource(outPath, o.Output); err != nil {
+	if err := guardOutputAgainstSource(outPath, auxOutputSources(o, outPath)...); err != nil {
 		return 0, err
 	}
-	if err := os.WriteFile(outPath, []byte(body), 0644); err != nil {
+	ensureOutDir(outPath)
+	if err := writeFileAtomic(outPath, []byte(body), 0644); err != nil {
 		return 0, fmt.Errorf("写入角色 DDL 失败: %v", err)
 	}
 	logx.Logf("角色 DDL 输出: %s（%d 个角色）", outPath, nRoles)
@@ -106,6 +115,9 @@ func exportLargeObjects(o *config.Options) (int, error) {
 	if strings.TrimSpace(o.LargeObjectOIDs) != "" && len(filter) == 0 {
 		return 0, fmt.Errorf("--large-object-oids %q 没有任何合法 OID（多个用英文逗号分隔），拒绝导出以避免意外导出全部大对象", o.LargeObjectOIDs)
 	}
+	if err := objects.PreflightLargeObjectRelationDecryptor(o, dbDir, o.PageSize); err != nil {
+		return 0, err
+	}
 	entries, err := objects.CollectLargeObjects(o, dbDir, version, isKB, o.PageSize, filter)
 	if err != nil {
 		return 0, err
@@ -114,39 +126,36 @@ func exportLargeObjects(o *config.Options) (int, error) {
 	defer objects.CleanupLargeObjectSpill(entries)
 	roleNames := catalog.BuildRoleNameMap(dbDir)
 	startMs := util.NowMs()
-	var w io.Writer = os.Stdout
 	outPath := ""
+	var n int
 	if o.Output != "" {
 		// v1.0.59 修复（P0-2）：o.Output 为具体文件时是数据导出保留路径，
 		// 大对象 SQL 一律落到其所在目录下的固定文件名，不再 O_TRUNC 覆盖数据文件
 		outPath = auxOutputPath(o, "large_objects.sql")
-		ensureOutDir(outPath)
 		// v1.0.59 修复（P0-3）：输出路径与数据保留路径冲突即拒绝
-		if err := guardOutputAgainstSource(outPath, o.Output); err != nil {
+		if err := guardOutputAgainstSource(outPath, auxOutputSources(o, outPath)...); err != nil {
 			return 0, err
 		}
-		f, err := os.Create(outPath)
-		if err != nil {
-			return 0, fmt.Errorf("无法创建输出文件: " + err.Error())
+		ensureOutDir(outPath)
+		// v1.4.2 修复（审计 P2-14）：辅助产物同样原子写。
+		var werr error
+		var nn int64
+		nn, werr = writeStreamAtomic(outPath, 0644, func(w io.Writer) (int64, error) {
+			c, werr := objects.WriteLargeObjectsSQL(w, entries, roleNames)
+			return int64(c), werr
+		})
+		n = int(nn)
+		if werr != nil {
+			return 0, fmt.Errorf("写入输出文件失败: %v", werr)
 		}
-		defer f.Close()
-		w = f
 		if o.Verbose {
 			logx.Logf("输出到: %s", outPath)
 		}
-	}
-	n, err := objects.WriteLargeObjectsSQL(w, entries, roleNames)
-	if err != nil {
-		return 0, err
-	}
-	// v1.0.63 修复（B-3）：只对【我们自己创建的文件】Sync。旧实现在无 -o 时
-	// w = os.Stdout（也是 *os.File），fsync 对管道/终端返回 EINVAL →
-	// `pg2sql --large-objects | less` 导出成功后反而报错、rows 记 0。
-	if outPath != "" {
-		if f, ok := w.(*os.File); ok {
-			if ferr := f.Sync(); ferr != nil {
-				return 0, fmt.Errorf("写入输出文件失败: %v", ferr)
-			}
+	} else {
+		var werr error
+		n, werr = objects.WriteLargeObjectsSQL(os.Stdout, entries, roleNames)
+		if werr != nil {
+			return 0, werr
 		}
 	}
 	if o.Verbose {
@@ -159,7 +168,9 @@ func exportLargeObjects(o *config.Options) (int, error) {
 		ElapsedMs: util.NowMs() - startMs, PageSize: o.PageSize, Encoding: currentTextEncoding(),
 	})
 	if o.ImportScript != "none" && outPath != "" {
-		makeImportScript(o, &engine.TableMeta{Schema: "pg_catalog", RelName: "large_objects"}, outPath, "sql", nil, "")
+		if err := makeImportScript(o, &engine.TableMeta{Schema: "pg_catalog", RelName: "large_objects"}, outPath, "sql", nil, ""); err != nil {
+			return 0, err
+		}
 	}
 	return n, nil
 }

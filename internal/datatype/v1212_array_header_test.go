@@ -4,13 +4,13 @@ package datatype
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"strings"
 	"testing"
 )
 
 // mkArrRaw：构造一个 4B 头的 varlena 数组载荷（ndim/dims/lbs 可任意设）。
-// 注意本仓库 VarlenaParse 把 4B 头解出的值直接当 payload 长度用，
-// 因此写头时填 payload 长度 << 2。
+// 注意 4B varlena 头的 total 包含头部自身 4 字节。
 func mkArrRaw(ndim, dataoffset int, elemtype uint32, dims []int32, lbs []int32) []byte {
 	put := func(buf *[]byte, v int32) {
 		b := make([]byte, 4)
@@ -28,7 +28,7 @@ func mkArrRaw(ndim, dataoffset int, elemtype uint32, dims []int32, lbs []int32) 
 		put(&payload, l)
 	}
 	out := make([]byte, 4)
-	binary.LittleEndian.PutUint32(out, uint32(len(payload))<<2)
+	binary.LittleEndian.PutUint32(out, uint32(len(payload)+4)<<2)
 	return append(out, payload...)
 }
 
@@ -79,6 +79,18 @@ func TestDecodeArrayCorruptHeader(t *testing.T) {
 	}
 }
 
+func TestV143ArrayCorruptOffsetIsReported(t *testing.T) {
+	_ = DefaultHitSummary()
+	raw := mkArrRaw(1, 21, 23, []int32{4}, []int32{1})
+	if got := DecodeValue(1007, raw); !strings.HasPrefix(got, `\x`) {
+		t.Fatalf("corrupt array offset must preserve raw bytes: %q", got)
+	}
+	if got := DefaultHitSnapshot(); got == "" {
+		t.Fatal("array corruption returned hex without a decode warning")
+	}
+	DefaultHitSummary()
+}
+
 // TestDecodeArrayEmptyStillWorks：ndim=0 是合法的空数组，仍必须输出 {}
 // 且不得计入降级统计（否则每张表的空数组列都会引发误报告警）。
 func TestDecodeArrayEmptyStillWorks(t *testing.T) {
@@ -94,6 +106,31 @@ func TestDecodeArrayEmptyStillWorks(t *testing.T) {
 
 // TestDecodeArrayValidStillWorks：回归护栏——正常二维数组（lbs=1）解出的
 // 文本不得因本修复而改变。
+func TestDecodeArrayRejectsCorruptEmptyHeader(t *testing.T) {
+	_ = DefaultHitSummary()
+	trailing := mkArrRaw(0, 0, 23, nil, nil)
+	trailing = append(trailing, 42, 0, 0, 0)
+	binary.LittleEndian.PutUint32(trailing, uint32(len(trailing))<<2)
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"nonzero dataoffset", mkArrRaw(0, 4, 23, nil, nil)},
+		{"trailing element bytes", trailing},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := `\x` + strings.ToUpper(hex.EncodeToString(tc.raw))
+			if got := DecodeValue(1007, tc.raw); got != want {
+				t.Fatalf("corrupt empty array must preserve raw bytes: got %q want %q", got, want)
+			}
+		})
+	}
+	if DefaultHitSnapshot() == "" {
+		t.Fatal("corrupt empty array must record a decode warning")
+	}
+}
+
 func TestDecodeArrayValidStillWorks(t *testing.T) {
 	payload := make([]byte, 0, 64)
 	put := func(v int32) {
@@ -115,10 +152,104 @@ func TestDecodeArrayValidStillWorks(t *testing.T) {
 	put(5)
 
 	raw := make([]byte, 4)
-	binary.LittleEndian.PutUint32(raw, uint32(len(payload))<<2)
+	binary.LittleEndian.PutUint32(raw, uint32(len(payload)+4)<<2)
 	raw = append(raw, payload...)
 
 	if got := DecodeArray(raw); got != "{{1,2},{3,4}}" {
 		t.Fatalf("正常二维数组解析错误: %q", got)
+	}
+}
+
+// P2-3：dim1 声称两个元素但只落盘一个时，必须整体退化为安全 hex，
+// 不能把第二个越界元素当成合法空串输出 {1,""}。
+func TestDecodeArrayTruncatedElementIsHex(t *testing.T) {
+	payload := make([]byte, 24)
+	binary.LittleEndian.PutUint32(payload[0:], 1)
+	binary.LittleEndian.PutUint32(payload[8:], 23)
+	binary.LittleEndian.PutUint32(payload[12:], 2)
+	binary.LittleEndian.PutUint32(payload[16:], 1)
+	binary.LittleEndian.PutUint32(payload[20:], 42)
+	raw := make([]byte, 4)
+	binary.LittleEndian.PutUint32(raw, uint32(len(payload)+4)<<2)
+	raw = append(raw, payload...)
+	if got := DecodeArray(raw); got != `\x`+strings.ToUpper(hex.EncodeToString(raw)) {
+		t.Fatalf("截断数组必须整体输出 hex，实际 %q", got)
+	}
+}
+
+// 短头 varlena 中声明的总长超过实际字节时同样不能解析部分元素。
+func TestDecodeArrayTruncatedVarlenaIsHex(t *testing.T) {
+	raw := []byte{0x7f, 1, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 0}
+	if got := DecodeArray(raw); got != `\x`+strings.ToUpper(hex.EncodeToString(raw)) {
+		t.Fatalf("截断 varlena 必须整体输出 hex，实际 %q", got)
+	}
+}
+
+func TestDecodeArrayLengthBoundaries(t *testing.T) {
+	oversized4B := mkArrRaw(1, 0, 23, []int32{1}, []int32{1})
+	oversized4B = append(oversized4B, 42, 0, 0, 0)
+	binary.LittleEndian.PutUint32(oversized4B, uint32(len(oversized4B)+4)<<2)
+	partialFixed := mkArrRaw(1, 0, 23, []int32{2}, []int32{1})
+	partialFixed = append(partialFixed, 42, 0, 0, 0)
+
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"4B 外层声明长度超出实际数据", oversized4B},
+		{"定长元素不足 4B", partialFixed[:26]},
+		{"短头元素声明长度超出实际数据", wrapShort(arrPayload(1, 0, 25, []int32{1}, []int32{1}, nil, []byte{0x09, 'x'}))},
+		{"4B 元素声明长度超出实际数据", wrapShort(arrPayload(1, 0, 25, []int32{1}, []int32{1}, nil, []byte{0x20, 0, 0, 0, 'x'}))},
+		{"NULL 位图缺失", wrapShort(arrPayload(1, 25, 23, []int32{1}, []int32{1}, nil, nil))},
+		{"元素区起点落入 NULL 位图", wrapShort(arrPayload(1, 21, 23, []int32{1}, []int32{1}, []byte{1}, []byte{42, 0, 0, 0}))},
+		{"自定义对齐后第二个定长元素缺失", wrapShort(arrPayload(1, 0, 829, []int32{2}, []int32{1}, nil, []byte{1, 2, 3, 4, 5, 6, 0, 0}))},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			want := `\x` + strings.ToUpper(hex.EncodeToString(c.raw))
+			if got := DecodeArray(c.raw); got != want {
+				t.Fatalf("不完整数组必须整体输出大写 hex：got %q want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestDecodeArrayBoundsFixedWidthAllocation(t *testing.T) {
+	raw := mkArrRaw(1, 0, 23, []int32{1 << 20}, []int32{1})
+	if len(raw) != 24 {
+		t.Fatalf("测试输入应为 24B, got %d", len(raw))
+	}
+	want := `\x` + strings.ToUpper(hex.EncodeToString(raw))
+	if got := DecodeArray(raw); got != want {
+		t.Fatalf("巨型维度但无元素数据必须退 hex: %q", got)
+	}
+	alloc := testing.Benchmark(func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			_ = DecodeArray(raw)
+		}
+	}).AllocedBytesPerOp()
+	if alloc > 64*1024 {
+		t.Fatalf("损坏 int4[] 仍分配了过大内存: %d bytes/op", alloc)
+	}
+}
+
+func TestDecodeArrayCompressedVarlenaStillWorks(t *testing.T) {
+	raw := mkArrRaw(1, 0, 23, []int32{1}, []int32{1})
+	raw = append(raw, 42, 0, 0, 0)
+	payload := raw[4:]
+
+	// 合法 PGLZ 纯字面流：每 8 个字面量前放一个零控制字节。
+	comp := make([]byte, 4)
+	binary.LittleEndian.PutUint32(comp, uint32(len(payload)))
+	for off := 0; off < len(payload); off += 8 {
+		comp = append(comp, 0)
+		comp = append(comp, payload[off:min(off+8, len(payload))]...)
+	}
+	compressed := make([]byte, 4)
+	binary.LittleEndian.PutUint32(compressed, uint32(4+len(comp))<<2|2)
+	compressed = append(compressed, comp...)
+
+	if got := DecodeArray(compressed); got != "{42}" {
+		t.Fatalf("4BC 数组解码错误：got %q want {42}", got)
 	}
 }

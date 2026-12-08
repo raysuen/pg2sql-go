@@ -9,9 +9,8 @@ import (
 // DeparsePartBound：relpartbound 节点树 → "FOR VALUES ..." / "DEFAULT" 子句。
 // 失败返回空串（调用方回退普通表 + 提示）。
 func DeparsePartBound(raw string) string {
-	p := &Parser{Src: raw}
-	n := p.ParseNode()
-	if p.err || n == nil || n.Kind != "PARTITIONBOUNDSPEC" {
+	n, ok := parseSingleNode(raw)
+	if !ok || n.Kind != "PARTITIONBOUNDSPEC" {
 		return ""
 	}
 	if n.s("is_default") == "true" {

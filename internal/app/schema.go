@@ -7,6 +7,7 @@ import (
 	"os"
 	"pg2sql/internal/catalog"
 	"pg2sql/internal/config"
+	"pg2sql/internal/datatype"
 	"pg2sql/internal/ddl"
 	"pg2sql/internal/integrity"
 	"pg2sql/internal/logx"
@@ -30,10 +31,15 @@ func exportSchemaObjects(o *config.Options) (int64, error) {
 		version = 12
 	}
 	isKB := catalog.IsKingbaseDatadir(dbDir)
+	datatype.InitDynamicDecodersOnce(dbDir, version, isKB)
 	sc, err := ddl.OpenSchemaCatalog(dbDir, version, isKB)
 	if err != nil {
 		return 0, err
 	}
+	// full-schema 独立运行时不会经过普通表导出的动态类型初始化；在节点树反解前
+	// 再次明确注入函数 namespace，避免用户 numeric(x,2) 等调用被误判为系统 CAST。
+	sc.SetProcNamespaces()
+	sc.BatchMode = o.Tables || o.AllTables || o.Schema != ""
 	filter := map[string]bool{}
 	if o.SchemaObjects != "" {
 		// v1.0.56 修复（P3-G10）：旧版对 --schema-objects 的取值不做合法性校验，
@@ -67,38 +73,36 @@ func exportSchemaObjects(o *config.Options) (int64, error) {
 		ddl.CreateSchemaStatements(sc)
 	// 写盘
 	if o.Output == "" {
-		io.WriteString(os.Stdout, header)
-		io.WriteString(os.Stdout, body)
+		n, err := writeSchemaDDL(os.Stdout, header, body)
+		if err != nil {
+			return n, fmt.Errorf("写入 stdout 失败: %w", err)
+		}
 		if o.Verbose {
 			logx.Logf("Schema DDL 输出完成")
 		}
 		reportSink.add(integrity.ExportReportEntry{
 			Table: "pg_catalog.schema_objects", Format: "ddl", Rows: 0, BadBlocks: 0,
-			File: "", Bytes: int64(len(header) + len(body)), Checksum: "",
+			File: "", Bytes: n, Checksum: "",
 			ElapsedMs: util.NowMs() - startMs, PageSize: o.PageSize, Encoding: currentTextEncoding(),
 		})
-		return int64(len(header) + len(body)), nil
+		return n, nil
 	}
 	// v1.0.59 修复（P0-2）：o.Output 为具体文件时是数据导出保留路径，
 	// 辅助 DDL 一律落到其所在目录下的固定文件名，不再 O_TRUNC 覆盖数据文件
 	outPath := auxOutputPath(o, "schema_objects.ddl")
-	ensureOutDir(outPath)
-	// v1.0.59 修复（P0-3）：输出路径与源数据文件 / 数据保留路径冲突即拒绝
-	if err := guardOutputAgainstSource(outPath, o.Output); err != nil {
+	if err := guardOutputAgainstSource(outPath, auxOutputSources(o, outPath)...); err != nil {
 		return 0, err
 	}
-	f, err := os.Create(outPath)
-	if err != nil {
-		return 0, fmt.Errorf("无法创建输出文件: " + err.Error())
-	}
-	defer f.Close()
-	n, err := io.WriteString(f, header+body)
+	ensureOutDir(outPath)
+	// v1.4.2 修复（审计 P2-14）：辅助产物同样走临时文件 + rename 原子写。
+	nn, err := writeStreamAtomic(outPath, 0644, func(w io.Writer) (int64, error) {
+		c, werr := io.WriteString(w, header+body)
+		return int64(c), werr
+	})
 	if err != nil {
 		return 0, fmt.Errorf("写入输出文件失败: %v", err)
 	}
-	if err := f.Sync(); err != nil {
-		return 0, fmt.Errorf("写入输出文件失败: %v", err)
-	}
+	n := int(nn)
 	if o.Verbose {
 		logx.Logf("输出到: %s", outPath)
 	}
@@ -107,5 +111,26 @@ func exportSchemaObjects(o *config.Options) (int64, error) {
 		File: outPath, Bytes: int64(n), Checksum: "",
 		ElapsedMs: util.NowMs() - startMs, PageSize: o.PageSize, Encoding: currentTextEncoding(),
 	})
+	return int64(n), nil
+}
+
+// writeSchemaDDL 分别检查 header/body 的写入错误与短写；header 失败时不继续
+// 写 body，返回值始终是实际已写入字节数。
+func writeSchemaDDL(w io.Writer, header, body string) (int64, error) {
+	n, err := io.WriteString(w, header)
+	if err != nil {
+		return int64(n), err
+	}
+	if n != len(header) {
+		return int64(n), io.ErrShortWrite
+	}
+	m, err := io.WriteString(w, body)
+	n += m
+	if err != nil {
+		return int64(n), err
+	}
+	if m != len(body) {
+		return int64(n), io.ErrShortWrite
+	}
 	return int64(n), nil
 }

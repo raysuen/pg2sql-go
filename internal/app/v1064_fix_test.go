@@ -70,10 +70,11 @@ func TestV1064ImportAllScript(t *testing.T) {
 	if iAA < 0 || iZZ < 0 || iAA > iZZ {
 		t.Fatalf("条目未按文件名排序")
 	}
-	// E-7：目标库存在性前置段（生成文本里 "$DB" 带 \" 转义）
-	if !strings.Contains(s, "SELECT 1 FROM pg_database WHERE datname='$DB'") ||
-		!strings.Contains(s, `CREATE DATABASE \"`) {
-		t.Fatalf("缺少 ensure-DB 前置段")
+	// E-7：目标库存在性前置段；数据库名必须经 psql 标准输入插值，不能拼进 SQL。
+	if !strings.Contains(s, "SELECT 1 FROM pg_database WHERE datname=:'db'") ||
+		!strings.Contains(s, `-f - <<'SQL'`) ||
+		!strings.Contains(s, `CREATE DATABASE :"db";`) {
+		t.Fatalf("缺少安全的 ensure-DB 前置段")
 	}
 }
 

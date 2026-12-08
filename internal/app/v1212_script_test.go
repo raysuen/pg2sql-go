@@ -4,7 +4,9 @@ package app
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"pg2sql/internal/integrity"
@@ -22,10 +24,22 @@ func TestV1212ImportScriptEmptyNotWritten(t *testing.T) {
 		{Table: "t1", File: filepath.Join(dir, "t1.sql"), Format: "sql", Error: "坏页"},
 		{Table: "t2", File: filepath.Join(dir, "t2.sql"), Format: "sql", Error: "坏页"},
 	}
-	makeImportAllScript(dir, entries, false, ",", nil)
-
-	if _, err := os.Stat(filepath.Join(dir, "import_all.sh")); err == nil {
-		t.Fatalf("全部条目失败时不应生成 import_all.sh（会误导用户以为导入成功）")
+	p := filepath.Join(dir, "import_all.sh")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\necho stale\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeImportAllScript(dir, entries, false, ",", nil); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "echo stale") || !strings.Contains(string(b), "exit 1") {
+		t.Fatalf("旧脚本未失效: %s", b)
+	}
+	if err := exec.Command("/bin/sh", p).Run(); err == nil {
+		t.Fatal("失败标记脚本必须返回非零")
 	}
 }
 

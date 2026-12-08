@@ -23,22 +23,32 @@ func buildMultiTuple(xmax uint32, infomask, infomask2 uint16) []byte {
 // v1.2.28（审计 #1）：FOR KEY SHARE 锁 + 另一事务 DELETE 后，xmax 为 multixact、
 // HEAP_XMAX_IS_MULTI 置于 t_infomask、HEAP_KEYS_UPDATED 置于 t_infomask2。
 // 旧实现拿 t_infomask 测 0x2000 恒假 → 删行被当活行导出。
-// v1.2.29（审计残留 P1）：NoKeyUpdate updater 不置 KEYS_UPDATED，multi 分支改为
-// 「LOCK_ONLY 未置即判删」——IS_MULTI 且无 LOCK_ONLY 一律不可见。
+// v1.2.29（审计残留 P1）：NoKeyUpdate updater 不置 KEYS_UPDATED，multi 分支曾改为
+// 「LOCK_ONLY 未置即判删」。但无法解析成员时 updater 可能已回滚，正确行为是披露不确定性。
 func TestMultiXactKeysUpdatedIsDeleted(t *testing.T) {
-	// 多成员 multi（含 updater，已提交）：infomask=IS_MULTI，infomask2=KEYS_UPDATED
+	// 多成员 multi（含 updater，已提交）：infomask=IS_MULTI，infomask2=KEYS_UPDATED。
+	// 无 CLOG/MX 可验证时只能作为删除候选，不能确定删除。
 	tup := ParseTuple(buildMultiTuple(9001, HEAP_XMAX_IS_MULTI, HEAP_KEYS_UPDATED), 16)
 	if tup == nil {
 		t.Fatal("ParseTuple 失败")
 	}
-	if deleted, certain := tup.IsDeletedCLog(nil); !deleted || !certain {
-		t.Fatalf("multixact 含 updater 应判已删且确定，got deleted=%v certain=%v", deleted, certain)
+	if deleted, certain := tup.IsDeletedCLog(nil); !deleted || certain {
+		t.Fatalf("未解析 multixact 应为不确定删除候选，got deleted=%v certain=%v", deleted, certain)
 	}
-	// NoKeyUpdate updater（审计残留 P1）：LOCK_ONLY 清、KEYS_UPDATED 未置——
-	// v1.2.28 及之前判活（错误），v1.2.29 起判删
+	if !tup.HintMissing() {
+		t.Fatal("未解析 multixact 必须通过 HintMissing 披露不确定性")
+	}
+	if !tup.IsLive() || tup.IsLiveCLog(nil, true) {
+		t.Fatal("未解析 multixact：主导出应按活行保留，审计模式才列为疑似死行")
+	}
+	tupCommittedHint := ParseTuple(buildMultiTuple(9001, HEAP_XMAX_IS_MULTI|HEAP_XMAX_COMMITTED, HEAP_KEYS_UPDATED), 16)
+	if v := tupCommittedHint.judgeXmax(nil); v != xmaxUncertain || !tupCommittedHint.HintMissing() {
+		t.Fatalf("IS_MULTI 残留 COMMITTED hint 仍不能代替成员解析，got verdict=%v hintMissing=%v", v, tupCommittedHint.HintMissing())
+	}
+	// NoKeyUpdate updater（LOCK_ONLY 清、KEYS_UPDATED 未置）同样无法仅凭 hint 判删。
 	tupNku := ParseTuple(buildMultiTuple(9001, HEAP_XMAX_IS_MULTI, HEAP_HOT_UPDATED), 16)
-	if deleted, _ := tupNku.IsDeletedCLog(nil); !deleted {
-		t.Fatal("含 NoKeyUpdate updater 的 multixact 应判已删（v1.2.29 修复点）")
+	if deleted, certain := tupNku.IsDeletedCLog(nil); !deleted || certain {
+		t.Fatalf("未解析 NoKeyUpdate multixact 应为不确定删除候选，got deleted=%v certain=%v", deleted, certain)
 	}
 	// 纯锁 multi（KEYS_UPDATED 未置位）：PG 会置 LOCK_ONLY，顶部拦截判活
 	tup2 := ParseTuple(buildMultiTuple(9001, HEAP_XMAX_IS_MULTI|HEAP_XMAX_LOCK_ONLY, HEAP_HOT_UPDATED), 16)

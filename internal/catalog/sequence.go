@@ -20,9 +20,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 
 	"pg2sql/internal/engine"
+	"pg2sql/internal/logx"
 )
 
 // resolveTablespaceRel：按 pg_tblspc/sys_tblspc 解析表空间关系文件路径。
@@ -85,13 +87,13 @@ type SequenceInfo struct {
 	RelFileNode uint32
 	TableSpace  uint32
 	TypeOID     uint32 // seqtypid：20=bigint（默认）, 21=smallint, 23=integer
-	Start       int64
-	Increment   int64
-	Max         int64
-	Min         int64
+	Start       string
+	Increment   string
+	Max         string
+	Min         string
 	Cache       int64
 	Cycle       bool
-	LastValue   int64
+	LastValue   string
 	IsCalled    bool
 	HasAttrs    bool // pg_sequence 读到（PG10+）
 	HasLast     bool // 读到了序列关系里的当前值
@@ -102,6 +104,11 @@ type SequenceInfo struct {
 	// OwnerRel/OwnerAtt：IDENTITY 序列的宿主表 OID 与列号（pg_depend.refobjid/refobjsubid）
 	OwnerRel uint32
 	OwnerAtt int
+	OwnerCol string // OWNED BY 列名（从 pg_attribute 解析）
+	// v1.4.0（六审 N6）：普通 OWNED BY 序列（pg_depend deptype='a'）的属主关系。
+	// 与 Internal（IDENTITY，deptype='i'）互斥。旧版不输出
+	// ALTER SEQUENCE ... OWNED BY，回灌后 DROP TABLE 不会连带删序列，dump/restore 语义漂移。
+	OwnedBy bool
 	// Warn：当前值读取失败的原因（v1.0.64 修复 E-8，典型：表空间序列文件未定位到）。
 	// 非空时调用方应输出告警注释——旧实现对表空间序列静默跳过 last_value，
 	// 回灌后从 START 重计数可能撞主键且零提示。
@@ -120,33 +127,48 @@ func (si *SequenceInfo) QualifiedName() string {
 // 统一带 IF NOT EXISTS：同一序列常被逐表 DDL 与 --full-schema 两条路径重复输出，
 // 且用户重复执行脚本时不应报错（选项以首次创建为准，与 PG 原生语义一致）。
 func (si *SequenceInfo) CreateSQL(q func(string) string) string {
+	if !si.HasAttrs {
+		return "-- 序列 " + q(si.Schema) + "." + q(si.Name) + " 的 pg_sequence 属性不可用，CREATE SEQUENCE 已省略（" + si.Warn + "）"
+	}
 	s := "CREATE SEQUENCE IF NOT EXISTS " + q(si.Schema) + "." + q(si.Name)
-	if si.HasAttrs {
-		switch si.TypeOID {
-		case 21:
-			s += " AS smallint"
-		case 23:
-			s += " AS integer"
-		}
-		if si.Increment != 0 {
-			s += " INCREMENT BY " + strconv.FormatInt(si.Increment, 10)
-		}
-		// MINVALUE/MAXVALUE 必须显式给出：AS integer 的默认区间与 bigint 不同
-		s += " MINVALUE " + strconv.FormatInt(si.Min, 10) +
-			" MAXVALUE " + strconv.FormatInt(si.Max, 10)
-		if si.Start != 0 {
-			s += " START WITH " + strconv.FormatInt(si.Start, 10)
-		}
-		if si.Cache != 0 {
-			s += " CACHE " + strconv.FormatInt(si.Cache, 10)
-		}
-		if si.Cycle {
-			s += " CYCLE"
-		} else {
-			s += " NO CYCLE"
-		}
+	switch si.TypeOID {
+	case 21:
+		s += " AS smallint"
+	case 23:
+		s += " AS integer"
+	case 4659:
+		s += " AS int16"
+	}
+	if si.Increment != "" && si.Increment != "0" {
+		s += " INCREMENT BY " + si.Increment
+	}
+	// MINVALUE/MAXVALUE 必须显式给出：AS integer 的默认区间与 bigint 不同
+	s += " MINVALUE " + si.Min + " MAXVALUE " + si.Max
+	if si.Start != "" && si.Start != "0" {
+		s += " START WITH " + si.Start
+	}
+	if si.Cache != 0 {
+		s += " CACHE " + strconv.FormatInt(si.Cache, 10)
+	}
+	if si.Cycle {
+		s += " CYCLE"
+	} else {
+		s += " NO CYCLE"
 	}
 	return s + ";"
+}
+
+func (si *SequenceInfo) IdentityOptionsSQL() string {
+	if !si.HasAttrs {
+		return ""
+	}
+	cycle := " NO CYCLE"
+	if si.Cycle {
+		cycle = " CYCLE"
+	}
+	return " (START WITH " + si.Start + " INCREMENT BY " + si.Increment +
+		" MINVALUE " + si.Min + " MAXVALUE " + si.Max +
+		" CACHE " + strconv.FormatInt(si.Cache, 10) + cycle + ")"
 }
 
 // SetvalSQL：把当前值同步到目标库（空串 = 没读到当前值，不输出）
@@ -159,7 +181,7 @@ func (si *SequenceInfo) SetvalSQL(q func(string) string, literal func(string) st
 		called = "false"
 	}
 	return "SELECT setval(" + literal(q(si.Schema)+"."+q(si.Name)) + "::regclass, " +
-		strconv.FormatInt(si.LastValue, 10) + ", " + called + ");"
+		si.LastValue + ", " + called + ");"
 }
 
 // WarnSQL：当前值读取失败的告警注释（空串 = 无告警）
@@ -176,6 +198,16 @@ var (
 	seqCacheV  map[string]*SequenceInfo
 	seqCacheOK bool
 )
+
+func isBuiltinSequenceSchema(name string) bool {
+	switch name {
+	case "pg_catalog", "information_schema", "sys", "sys_catalog", "sysaudit", "sysmac", "sys_hm", "sys_toast",
+		"sysencrypt", "kdb_schedule", "dbms_scheduler", "dbms_job", "perf", "xlog_record_read",
+		"rg", "rg_tde", "pg_toast", "pg_bitmapindex":
+		return true
+	}
+	return strings.HasPrefix(name, "pg_temp_") || strings.HasPrefix(name, "pg_toast_temp_")
+}
 
 // SequencesCached：按 dbDir 缓存的序列清单（key = "schema.name"）。
 // 目录扫描只做一次：逐表 DDL 生成时会反复查询。
@@ -221,7 +253,10 @@ func CollectSequences(dbDir string, version int, isKB bool) map[string]*Sequence
 		}
 		ns := nsMap[row.RelNamespace]
 		if ns == "" {
-			ns = "public"
+			logx.ErrorExit(fmt.Sprintf("pg_namespace 缺失或不可读：序列 OID %d 的 namespace OID %d 无法解析，已中止以避免误归入 public", row.OID, row.RelNamespace))
+		}
+		if isBuiltinSequenceSchema(ns) {
+			continue
 		}
 		si := &SequenceInfo{
 			OID: row.OID, Schema: ns, Name: row.RelName,
@@ -233,35 +268,50 @@ func CollectSequences(dbDir string, version int, isKB bool) map[string]*Sequence
 	if len(out) == 0 {
 		return out
 	}
+	markAttrsUnavailable := func(si *SequenceInfo, detail string) {
+		si.HasAttrs = false
+		if si.Warn == "" {
+			si.Warn = detail
+		}
+	}
 	// pg_sequence（PG10+）：relfilenode 2224
-	if p := engine.DetectSysFile(dbDir, 2224, map[string]bool{"pg_sequence": true, "sys_sequence": true}, 0); p != "" {
-		if cols := engine.NamedTableLayout(dbDir, 2224, version, isKB); len(cols) > 0 {
-			for tup := range engine.IterSysTuples(p, version, isKB) {
-				f, _ := engine.ParseNamedTuple(tup, cols, false, false)
-				if len(f) == 0 {
-					continue
-				}
-				si := byOID[engine.FU32(f, "seqrelid")]
-				if si == nil {
-					continue
-				}
-				si.TypeOID = engine.FU32(f, "seqtypid")
-				si.Start = engine.FInt64(f, "seqstart")
-				si.Increment = engine.FInt64(f, "seqincrement")
-				si.Max = engine.FInt64(f, "seqmax")
-				si.Min = engine.FInt64(f, "seqmin")
-				si.Cache = engine.FInt64(f, "seqcache")
-				si.Cycle = engine.FBool(f, "seqcycle")
-				// v1.0.64 修复（E-13）：INCREMENT 0 对任何真序列都不合法（FInt64 解析
-				// 失败时静默返 0 的兜底值）。视为整行属性不可信，禁用选项输出，
-				// 否则会生成 `INCREMENT BY 0 START WITH 0` 的非法 DDL。
-				if si.Increment == 0 {
-					si.HasAttrs = false
-					si.Warn = "pg_sequence 属性解析异常（INCREMENT=0），选项未导出，请按目标端默认重建后人工校准"
-					continue
-				}
-				si.HasAttrs = true
+	seqPath := engine.DetectSysFile(dbDir, 2224, map[string]bool{"pg_sequence": true, "sys_sequence": true}, 0)
+	if seqPath == "" {
+		for _, si := range byOID {
+			markAttrsUnavailable(si, "pg_sequence/sys_sequence 不可用，序列属性未导出，禁止按目标端默认值重建")
+		}
+	} else if cols := engine.NamedTableLayout(dbDir, 2224, version, isKB); len(cols) > 0 {
+		for tup := range engine.IterSysTuples(seqPath, version, isKB) {
+			f, _ := engine.ParseNamedTuple(tup, cols, false, false)
+			if len(f) == 0 {
+				continue
 			}
+			si := byOID[engine.FU32(f, "seqrelid")]
+			if si == nil {
+				continue
+			}
+			si.TypeOID = engine.FU32(f, "seqtypid")
+			start, startOK := engine.FIntText(f, "seqstart")
+			increment, incrementOK := engine.FIntText(f, "seqincrement")
+			maxValue, maxOK := engine.FIntText(f, "seqmax")
+			minValue, minOK := engine.FIntText(f, "seqmin")
+			if !startOK || !incrementOK || !maxOK || !minOK || increment == "0" {
+				markAttrsUnavailable(si, "pg_sequence 属性解析异常（整数字段缺失、长度异常或 INCREMENT=0），序列定义已省略")
+				continue
+			}
+			si.Start, si.Increment, si.Max, si.Min = start, increment, maxValue, minValue
+			si.Cache = engine.FInt64(f, "seqcache")
+			si.Cycle = engine.FBool(f, "seqcycle")
+			si.HasAttrs = true
+		}
+	} else {
+		for _, si := range byOID {
+			markAttrsUnavailable(si, "pg_sequence/sys_sequence 列布局不可用，序列属性未导出，禁止按目标端默认值重建")
+		}
+	}
+	for _, si := range byOID {
+		if !si.HasAttrs && si.Warn == "" {
+			markAttrsUnavailable(si, "pg_sequence/sys_sequence 中缺少该序列的属性行，序列定义已省略")
 		}
 	}
 	// pg_depend（2608）：IDENTITY 列的序列是 deptype='i' 的内部依赖
@@ -283,6 +333,27 @@ func CollectSequences(dbDir string, version int, isKB bool) map[string]*Sequence
 							si.OwnerAtt = int(int16(engine.FU16(f, "refobjsubid")))
 						}
 					}
+				} else if c := engine.FCstr(f, "deptype"); len(c) > 0 && c[0] == 'a' {
+					// v1.4.0（六审 N6）：ALTER SEQUENCE ... OWNED BY 产生的普通属主依赖
+					if engine.FU32(f, "refclassid") == PG_CLASS_RELFILE {
+						if si := byOID[engine.FU32(f, "objid")]; si != nil {
+							si.OwnedBy = true
+							si.OwnerRel = engine.FU32(f, "refobjid")
+							si.OwnerAtt = int(int16(engine.FU16(f, "refobjsubid")))
+						}
+					}
+				}
+			}
+		}
+	}
+	// 普通 OWNED BY / IDENTITY 依赖的宿主列名；动态属性布局不可用时留空，
+	// 由 DDL 层输出明确告警，不静默省略属主关系。
+	for _, si := range byOID {
+		if si.OwnerRel != 0 && si.OwnerAtt > 0 {
+			for _, col := range engine.NamedTableLayout(dbDir, si.OwnerRel, version, isKB) {
+				if col.AttNum == si.OwnerAtt {
+					si.OwnerCol = col.Name
+					break
 				}
 			}
 		}
@@ -314,17 +385,26 @@ func CollectSequences(dbDir string, version int, isKB bool) map[string]*Sequence
 			if len(f) == 0 {
 				continue
 			}
-			si.LastValue = engine.FInt64(f, "last_value")
+			lastValue, ok := engine.FIntText(f, "last_value")
+			if !ok {
+				si.Warn = "last_value 字段长度异常，当前值未同步"
+				continue
+			}
+			si.LastValue = lastValue
 			si.HasLast = true
 			if _, ok := f["is_called"]; ok {
 				si.IsCalled = engine.FBool(f, "is_called")
 			} else {
-				// PG10-13 的序列关系只有 last_value 一列，is_called 不在元组里。
-				// 取 true（宁可跳号也不产生重复值）：last==start 且未调用过时
-				// 会多跳一个，但绝不会把已用过的值再发一次。
+				// 序列元组自 8.4 起恒含 last_value/log_cnt/is_called（v1.4.7 更正：
+				// 旧注释误称 PG10-13 无 is_called）。仅当列布局异常导致该字段
+				// 缺失时取 true（宁可跳号也不产生重复值）：last==start 且未调用
+				// 过时会多跳一个，但绝不会把已用过的值再发一次。
 				si.IsCalled = true
 			}
 			break
+		}
+		if !si.HasLast && si.Warn == "" {
+			si.Warn = "序列关系中没有可读的 live 元组，当前值未同步，禁止按列 MAX 值兜底"
 		}
 	}
 	// 稳定顺序由调用方排序（map 本身无序）

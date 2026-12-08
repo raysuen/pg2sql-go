@@ -4,6 +4,7 @@ package app
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"pg2sql/internal/catalog"
 	"pg2sql/internal/config"
 	"pg2sql/internal/datatype"
@@ -24,50 +25,179 @@ import (
 //
 // 注：shell 层需用单引号包裹双引号，如 --table-name '"a,b",c'
 func splitTableNames(s string) ([]string, error) {
+	return scanTableNames(s, false)
+}
+
+func splitTableNameSpecs(s string) ([]string, error) {
+	return scanTableNames(s, true)
+}
+
+func scanTableNames(s string, preserveQuotes bool) ([]string, error) {
 	var out []string
 	var cur strings.Builder
+	var quoted []bool
 	inQuote := false
+	write := func(c byte) {
+		cur.WriteByte(c)
+		quoted = append(quoted, inQuote)
+	}
+	flush := func() {
+		raw := cur.String()
+		start, end := 0, len(raw)
+		for start < end && !quoted[start] && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\n' || raw[start] == '\r') {
+			start++
+		}
+		for end > start && !quoted[end-1] && (raw[end-1] == ' ' || raw[end-1] == '\t' || raw[end-1] == '\n' || raw[end-1] == '\r') {
+			end--
+		}
+		if n := raw[start:end]; n != "" {
+			out = append(out, n)
+		}
+		cur.Reset()
+		quoted = quoted[:0]
+	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case c == '"' && !inQuote:
 			inQuote = true
+			if preserveQuotes {
+				write(c)
+			}
 		case c == '"' && inQuote:
-			// SQL 风格双写转义："" → 字面 "
 			if i+1 < len(s) && s[i+1] == '"' {
-				cur.WriteByte('"')
+				if preserveQuotes {
+					write(c)
+					write(s[i+1])
+				} else {
+					write(c)
+				}
 				i++
 			} else {
 				inQuote = false
+				if preserveQuotes {
+					write(c)
+				}
 			}
 		case c == ',' && !inQuote:
-			n := strings.TrimSpace(cur.String())
-			cur.Reset()
-			if n != "" {
-				out = append(out, n)
-			}
+			flush()
 		default:
-			cur.WriteByte(c)
+			write(c)
 		}
 	}
 	if inQuote {
 		return nil, fmt.Errorf("表名引号未闭合: %s", s)
 	}
-	if n := strings.TrimSpace(cur.String()); n != "" {
-		out = append(out, n)
-	}
+	flush()
 	return out, nil
 }
 
-func runNamedTables(o *config.Options, names []string, tables map[string]*engine.TableMeta) error {
-	// 多表导出必须指定导出类型 --sql 或 --data
-	// v1.2.29（审计残留 P3）：纯 --deleted/--only-deleted（无数据格式）走到这里
-	// 时报错文案要给出可执行的改法——删除行必须有输出通道，正确写法是 --sql --deleted
-	if !o.SQL && !o.Data {
-		if o.Deleted || o.OnlyDeleted {
-			return fmt.Errorf("--table-name 多表导出必须指定导出类型: --sql / --data / --text（--deleted/--only-deleted 只是把删除行写进数据文件，请改用 --sql --deleted）")
+func parseQualifiedTableName(s string) (schema, table string, qualified bool, err error) {
+	var parts []string
+	for i := 0; i < len(s); {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
 		}
-		return fmt.Errorf("--table-name 多表导出必须指定导出类型: --sql / --data / --text")
+		if i == len(s) {
+			break
+		}
+		var b strings.Builder
+		if s[i] == '"' {
+			i++
+			closed := false
+			for i < len(s) {
+				if s[i] != '"' {
+					b.WriteByte(s[i])
+					i++
+					continue
+				}
+				if i+1 < len(s) && s[i+1] == '"' {
+					b.WriteByte('"')
+					i += 2
+					continue
+				}
+				i++
+				closed = true
+				break
+			}
+			if !closed {
+				return "", "", false, fmt.Errorf("表名引号未闭合: %s", s)
+			}
+		} else {
+			start := i
+			for i < len(s) && s[i] != '.' && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+				if s[i] == '"' {
+					return "", "", false, fmt.Errorf("标识符引号位置无效: %s", s)
+				}
+				i++
+			}
+			b.WriteString(s[start:i])
+		}
+		if b.Len() == 0 {
+			return "", "", false, fmt.Errorf("表名包含空标识符: %s", s)
+		}
+		parts = append(parts, b.String())
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+		if i == len(s) {
+			break
+		}
+		if s[i] != '.' {
+			return "", "", false, fmt.Errorf("表名格式无效: %s", s)
+		}
+		i++
+		if i == len(s) {
+			return "", "", false, fmt.Errorf("表名以点号结尾: %s", s)
+		}
+	}
+	if len(parts) == 1 {
+		return "", parts[0], false, nil
+	}
+	if len(parts) == 2 {
+		return parts[0], parts[1], true, nil
+	}
+	return "", "", false, fmt.Errorf("表名最多包含 schema.table 两个标识符: %s", s)
+}
+
+func findTableByName(tables map[string]*engine.TableMeta, name string) *engine.TableMeta {
+	schema, table, qualified, err := parseQualifiedTableName(name)
+	if err != nil {
+		return nil
+	}
+	if qualified {
+		for _, tm := range tables {
+			if tm != nil && tm.Schema == schema && tm.RelName == table {
+				return tm
+			}
+		}
+		return nil
+	}
+	var pick *engine.TableMeta
+	for _, tm := range tables {
+		if tm == nil || tm.RelName != table {
+			continue
+		}
+		if pick == nil || (tm.Schema == "public") != (pick.Schema == "public") && tm.Schema == "public" ||
+			(tm.Schema == "public") == (pick.Schema == "public") && tableMetaKey(tm) < tableMetaKey(pick) {
+			pick = tm
+		}
+	}
+	return pick
+}
+
+func tableMetaKey(tm *engine.TableMeta) string {
+	return engine.QuoteName(tm.Schema) + "." + engine.QuoteName(tm.RelName)
+}
+
+func runNamedTables(o *config.Options, names []string, tables map[string]*engine.TableMeta) error {
+	// v1.4.3（六审 C4）：与批量 runAllTables 统一用 rowOutputType 判定。
+	// 旧校验只认 --sql/--data，`--table-name a,b --ddl`（逐表 DDL）与 --count
+	// 被误拒——export.go 本身按 DDL-only/count 收尾，runAllTables 也早已放开
+	// 同样组合（v1.0.62），两条多表路径口径不一致。纯 --deleted 在参数归一化
+	// 后 o.SQL=true，不会落到这里。
+	if !rowOutputType(o) {
+		return fmt.Errorf("--table-name 多表导出必须指定输出类型: --sql / --data / --text / --ddl / --count")
 	}
 	// 多表导出必须使用 -o 指定输出目录
 	if o.Output == "" {
@@ -87,7 +217,7 @@ func runNamedTables(o *config.Options, names []string, tables map[string]*engine
 	// v1.2.20（冗余清理）：递归体与 run.go expandParentToLeaves 合一（partitionLeaves），
 	// oidMap 构建同样走 buildOIDIndex，多表循环仍只建一份索引。
 	oidMap := buildOIDIndex(tables)
-	expandLeaf := func(t *engine.TableMeta) []*engine.TableMeta {
+	expandLeaf := func(t *engine.TableMeta) ([]*engine.TableMeta, error) {
 		return partitionLeaves(oidMap, t)
 	}
 	// v1.0.38：先收集导出任务（分区父表展开为叶子），再按 --jobs 并行/串行导出
@@ -114,7 +244,7 @@ func runNamedTables(o *config.Options, names []string, tables map[string]*engine
 	integrity.ResetSkip()
 	integrity.ResetTypeCoverage()
 	for _, n := range names {
-		tm := catalog.FindTableInMeta(tables, n)
+		tm := findTableByName(tables, n)
 		if tm == nil {
 			missing = append(missing, n)
 			integrity.AddSkip(integrity.SkipEntry{Table: n, Reason: "named_missing", Detail: "catalog 中未找到该表名"})
@@ -136,7 +266,12 @@ func runNamedTables(o *config.Options, names []string, tables map[string]*engine
 				collectPartParents(tm, &parents)
 				tasks = append(tasks, parents...)
 			}
-			leaves := expandLeaf(tm)
+			leaves, err := expandLeaf(tm)
+			if err != nil {
+				integrity.AddSkip(integrity.SkipEntry{Table: tm.FullName(), Schema: tm.Schema, RelKind: tm.RelKind,
+					Reason: "partition_child_missing", Detail: err.Error()})
+				return err
+			}
 			if len(leaves) == 0 {
 				logx.Logf("分区父表 %s 无叶子子分区，跳过", tm.FullName())
 				integrity.AddSkip(integrity.SkipEntry{Table: tm.FullName(), Schema: tm.Schema, RelKind: tm.RelKind,
@@ -151,13 +286,22 @@ func runNamedTables(o *config.Options, names []string, tables map[string]*engine
 		}
 		tasks = append(tasks, tm)
 	}
+	// v1.4.2（审计 P2-13）：按 OID/最终路径去重，防止并发写同一文件
+	if dt, derr := dedupAndCheckTasks(o, tasks); derr != nil {
+		return derr
+	} else {
+		tasks = dt
+	}
 	exported, failed := exportTasks(o, tasks)
 	// B13 修复：writeReport 仅在主流程调用一次（避免批量成功路径双写）；
 	// 主流程错误分支会先写报告（保留部分结果）再退出
 	if o.ImportScript != "none" {
 		// v1.0.65（F14）：按任务依赖序生成（tasks 已被 exportTasks 内
 		// SortTablesPartitionFirst 按分区深度稳定排序，父表在前）
-		makeImportAllScript(outDir, reportSink.snapshot(), o.Header, o.ResolveDelimiter(), taskOrder(tasks))
+		if err := makeImportAllScript(outDir, reportSink.snapshot(), o.Header, o.ResolveDelimiter(), taskOrder(tasks)); err != nil {
+			reportSink.add(integrity.ExportReportEntry{Table: "pg_catalog.import_script", Format: "error", File: filepath.Join(outDir, "import_all.sh"), Error: err.Error()})
+			return err
+		}
 	}
 	logx.Logf("批量导出完成: 成功 %d 张表, 未匹配 %d, 失败 %d", exported, len(missing), len(failed))
 	if len(missing) > 0 {
@@ -179,6 +323,7 @@ var batchExportActive bool
 
 func exportTasks(o *config.Options, tasks []*engine.TableMeta) (exported int, failed []string) {
 	batchExportActive = true
+	defer func() { batchExportActive = false }()
 	// v1.0.52：分区依赖排序——父表必须先于子表建表（PARTITION OF 语法要求）。
 	// 按分区链深度稳定排序：父(0) → 子(1) → 孙(2)；非分区表深度 0 保持原顺序。
 	ddl.SortTablesPartitionFirst(tasks)
@@ -239,7 +384,7 @@ func exportTasks(o *config.Options, tasks []*engine.TableMeta) (exported int, fa
 			if o.Verbose {
 				logx.Logf("批量导出表: %s", tm.FullName())
 			}
-			if err := safeExportOneTable(o, tm, nil); err != nil {
+			if err := safeExportOneTable(o, tm, nil, true); err != nil {
 				logx.Logf("表 %s 导出失败: %v", tm.FullName(), err)
 				recordFailure(tm, err)
 				failed = append(failed, tm.FullName())
@@ -262,7 +407,9 @@ func exportTasks(o *config.Options, tasks []*engine.TableMeta) (exported int, fa
 			if o.Verbose {
 				logx.Logf("批量导出表: %s", tm.FullName())
 			}
-			if err := safeExportOneTable(o, tm, nil); err != nil {
+			workerOpts := *o
+			workerOpts.Jobs = 1
+			if err := safeExportOneTable(&workerOpts, tm, nil, false); err != nil {
 				logx.Logf("表 %s 导出失败: %v", tm.FullName(), err)
 				recordFailure(tm, err)
 				mu.Lock()
@@ -276,20 +423,31 @@ func exportTasks(o *config.Options, tasks []*engine.TableMeta) (exported int, fa
 		}()
 	}
 	wg.Wait()
+	warnings := decodingWarnings(true)
+	for _, warning := range warnings {
+		logx.Logf("%s", warning)
+	}
+	if len(warnings) > 0 {
+		integrity.AddSkip(integrity.SkipEntry{
+			Table:  "pg_catalog.decode_warning",
+			Reason: "value_decode_degraded",
+			Detail: strings.Join(warnings, "; "),
+		})
+	}
 	return exported, failed
 }
 
 // safeExportOneTable：v1.0.55 R1 panic 隔离。批量导出此前无 recover，
 // 一张表解析中 panic（极端损坏页/未知结构）会让整个进程崩溃、其余表的
 // 已导出成果与 report 全部丢失。现单表 panic 转为该表失败记录。
-func safeExportOneTable(o *config.Options, tm *engine.TableMeta, parent *engine.TableMeta) (err error) {
+func safeExportOneTable(o *config.Options, tm *engine.TableMeta, parents []*engine.TableMeta, collectDecodeWarnings bool) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("内部错误(panic): %v", r)
 			logx.Logf("表 %s 导出 panic（已隔离，不影响其他表）: %v\n%s", tm.FullName(), r, debug.Stack())
 		}
 	}()
-	return exportOneTable(o, tm, parent)
+	return exportOneTable(o, tm, parents, collectDecodeWarnings)
 }
 
 // rowOutputType：是否请求了逐表产物（数据/DDL/计数/审计行）。
@@ -301,6 +459,10 @@ func rowOutputType(o *config.Options) bool {
 
 // ---------- 批量导出（--tables 用户表 / --all-tables 全部表 / --schema 指定模式）----------
 func runAllTables(o *config.Options) error {
+	return runAllTablesInternal(o, nil)
+}
+
+func runAllTablesInternal(o *config.Options, order *[]string) error {
 	// 强制约束：批量导出至少要有一件产物（逐表行/DDL，或库级辅助产物）
 	if !rowOutputType(o) && !o.FullSchema && !o.LargeObjects && !o.Roles {
 		return fmt.Errorf("--schema/--tables/--all-tables 批量导出必须指定输出类型: --sql / --data / --ddl（或 --full-schema / --large-objects / --roles）")
@@ -317,6 +479,11 @@ func runAllTables(o *config.Options) error {
 		}
 		if err := os.MkdirAll(outDir, 0755); err != nil {
 			return fmt.Errorf("无法创建输出目录: " + err.Error())
+		}
+	}
+	if o.ImportScript != "none" {
+		if err := invalidateExistingImportScripts(outDir); err != nil {
+			return err
 		}
 	}
 	dbDir := resolveDbDir(o)
@@ -343,7 +510,7 @@ func runAllTables(o *config.Options) error {
 	for _, tm := range tableList {
 		fn := tm.FullName()
 		// schema 过滤（精确前缀 schema.）
-		if o.Schema != "" && !strings.HasPrefix(fn, o.Schema+".") {
+		if o.Schema != "" && tm.Schema != o.Schema {
 			skipped++
 			integrity.AddSkip(integrity.SkipEntry{Table: fn, Schema: tm.Schema, RelKind: tm.RelKind,
 				Reason: "schema_filter", Detail: "--schema " + o.Schema + " 之外的表"})
@@ -393,18 +560,22 @@ func runAllTables(o *config.Options) error {
 		}
 		tasks = append(tasks, tm)
 	}
+	if order != nil {
+		defer func() { *order = taskOrder(tasks) }()
+	}
 	var exported, failedCount int
 	var failed []string
 	if doRows {
+		// v1.4.2（审计 P2-13）：按 OID/最终路径去重，防止并发写同一文件
+		if dt, derr := dedupAndCheckTasks(o, tasks); derr != nil {
+			return derr
+		} else {
+			tasks = dt
+		}
 		exported, failed = exportTasks(o, tasks)
 		failedCount = len(failed)
 	}
-	// B13 修复：writeReport 仅在主流程调用一次（避免批量成功路径双写）
-	if o.ImportScript != "none" {
-		// v1.0.65（F14）：按任务依赖序生成（tasks 已被 exportTasks 内
-		// SortTablesPartitionFirst 按分区深度稳定排序，父表在前）
-		makeImportAllScript(outDir, reportSink.snapshot(), o.Header, o.ResolveDelimiter(), taskOrder(tasks))
-	}
+	// import_all.sh 延后到辅助 Schema/大对象/角色产物全部成功后生成。
 	if doRows {
 		logx.Logf("批量导出完成: 成功 %d 张表, 跳过 %d, 失败 %d", exported, skipped, failedCount)
 	} else {

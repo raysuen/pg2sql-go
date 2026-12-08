@@ -9,6 +9,7 @@ import (
 	"pg2sql/internal/engine"
 	"pg2sql/internal/integrity"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -30,16 +31,9 @@ func qualTypeName(tm *engine.TableMeta, oid uint32) string {
 	return engine.QuoteName(base)
 }
 
-// isUserTypeOID：该 oid 是否为枚举/域/复合等用户自定义类型。
+// isUserTypeOID：v1.4.2（审计冗余）统一转调 datatype.IsUserTypeOID。
 func isUserTypeOID(oid uint32) bool {
-	if datatype.DynamicTypeDefs == nil {
-		return false
-	}
-	td, ok := datatype.DynamicTypeDefs[oid]
-	if !ok {
-		return false
-	}
-	return td.Type == 'e' || td.Type == 'd' || td.Type == 'c'
+	return datatype.IsUserTypeOID(oid)
 }
 
 // wrapDuplicateGuard：把 CREATE TYPE / CREATE DOMAIN 包进 DO 块，已存在时静默跳过。
@@ -95,6 +89,102 @@ func generateDDL(tm *engine.TableMeta) string {
 		return oid
 	}
 
+	// catalog-json 往返过去只保留类型裸名，遇到旧文件时 DynamicTypeDefs 可能为空。
+	// 在写任何 SQL 前验证自定义类型定义闭包；不完整则整张 CREATE TABLE 失败关闭，
+	// 不能把 "oid:N" 或指向错误 schema 的裸名静默写进可执行 DDL。
+	typeState := map[uint32]uint8{} // 1=visiting, 2=complete
+	var typeComplete func(uint32) bool
+	typeComplete = func(oid uint32) bool {
+		if _, ok := builtinTypeNames[oid]; ok {
+			return true
+		}
+		if _, ok := datatype.CharTypeSQL(oid); ok {
+			return true
+		}
+		if typeState[oid] == 2 {
+			return true
+		}
+		if typeState[oid] == 1 {
+			return false
+		}
+		td := datatype.DynamicTypeDefs[oid]
+		if td == nil {
+			return false
+		}
+		if (td.Type == 'e' || td.Type == 'd' || td.Type == 'c' || td.Type == 'r' || td.Type == 'm') &&
+			catalog.IsCatalogJSONTable(tm) && catalog.TypeSchemaName(oid) == "" {
+			return false
+		}
+		typeState[oid] = 1
+		ok := false
+		switch td.Type {
+		case 'e':
+			_, ok = datatype.EnumMapSnapshot()[oid]
+			ok = ok && len(datatype.EnumMapSnapshot()[oid]) > 0
+		case 'd':
+			ok = td.Base != 0 && typeComplete(depElemOID(td.Base))
+		case 'r':
+			rd, has := datatype.DynamicRangeDefs[oid]
+			ok = has && rd.Subtype != 0 && typeComplete(depElemOID(rd.Subtype))
+		case 'm':
+			roid := datatype.RangeOIDForMultirange(oid)
+			ok = roid != 0 && typeComplete(roid)
+		case 'c':
+			attrs := datatype.CompositeAttrs[td.TypRelid]
+			ok = td.TypRelid != 0 && len(attrs) > 0
+			liveAttrs := 0
+			if ok {
+				for _, a := range attrs {
+					if a == nil || a.AttIsDropped {
+						continue
+					}
+					liveAttrs++
+					if !typeComplete(depElemOID(a.AttTypID)) {
+						ok = false
+						break
+					}
+				}
+			}
+			ok = ok && liveAttrs > 0
+		}
+		if ok {
+			typeState[oid] = 2
+		}
+		return ok
+	}
+	var unresolvedTypes []string
+	for _, c := range tm.Columns {
+		if c.Dropped {
+			continue
+		}
+		oid := c.TypeOID
+		if eo, ok := datatype.UserArrayElemOID(oid); ok {
+			oid = eo
+		}
+		needsDefinition := isUserTypeOID(oid)
+		if needsDefinition && catalog.IsCatalogJSONTable(tm) && catalog.TypeSchemaName(oid) == "" {
+			unresolvedTypes = append(unresolvedTypes, fmt.Sprintf("%s(oid=%d,schema unknown)", engine.QuoteName(c.Name), oid))
+			continue
+		}
+		if !needsDefinition && tm.DbDir == "" && datatype.DynamicTypeDefs[oid] == nil {
+			if _, builtin := builtinTypeNames[oid]; !builtin {
+				if _, charType := datatype.CharTypeSQL(oid); !charType {
+					needsDefinition = true // 旧 catalog-json 中只有裸名的未知自定义类型
+				}
+			}
+		}
+		if needsDefinition && !typeComplete(oid) {
+			unresolvedTypes = append(unresolvedTypes, fmt.Sprintf("%s(oid=%d)", engine.QuoteName(c.Name), oid))
+		}
+	}
+	if len(unresolvedTypes) > 0 {
+		integrity.AddSkip(integrity.SkipEntry{Table: tm.FullName(), Schema: tm.Schema, RelKind: tm.RelKind,
+			Reason: "custom_type_unresolved",
+			Detail: "catalog-json 缺少完整自定义类型定义或依赖：" + strings.Join(unresolvedTypes, ", ") + "；已省略 CREATE TABLE，需重新导出 meta.json 或提供 --datadir"})
+		return "-- 注意: 表 " + tm.FullName() + " 的自定义类型定义不完整，已省略 CREATE TABLE；" +
+			"请重新导出包含 type_defs/enums/composite_attrs 的 meta.json 或提供 --datadir\n"
+	}
+
 	// emitTypeClosure：递归发射 oid 的全部自定义类型依赖（被依赖者先输出），
 	// 再发射 oid 自身。seen 全局去重（同类型只输出一次），visiting 防环。
 	var emitTypeClosure func(oid uint32)
@@ -133,10 +223,25 @@ func generateDDL(tm *engine.TableMeta) string {
 		case 'c':
 			if td.TypRelid != 0 {
 				for _, a := range datatype.CompositeAttrs[td.TypRelid] {
+					if a == nil || a.AttIsDropped {
+						continue
+					}
 					emitTypeClosure(depElemOID(a.AttTypID))
 				}
 			}
 			emitted = emitCompositeStmt(&sb, tm, oid)
+		case 'r':
+			if rd := datatype.DynamicRangeDefs[oid]; rd.Subtype != 0 {
+				emitTypeClosure(depElemOID(rd.Subtype))
+			}
+			emitted = emitRangeStmt(&sb, tm, oid)
+		case 'm':
+			// multirange 无独立 CREATE TYPE：PG14+ 随 CREATE TYPE AS RANGE 自动
+			// 生成同名 multirange，发射其 range 闭包即可。
+			if roid := datatype.RangeOIDForMultirange(oid); roid != 0 {
+				emitTypeClosure(roid)
+				emitted = true
+			}
 		}
 	}
 
@@ -170,6 +275,18 @@ func generateDDL(tm *engine.TableMeta) string {
 				emitTypeClosure(depElemOID(c.TypeOID))
 			}
 		}
+		// range/multirange 段（v1.4.4 十审 P2）：列的直接类型（或其数组元素）是
+		// 自定义 range/multirange 时，闭包发射 CREATE TYPE AS RANGE。内置 range
+		// 在 builtinTypeNames 里，typeComplete 直接放行、emitRangeStmt 无 RangeDef
+		// 返回 false，不会误发射。
+		for _, c := range tm.Columns {
+			if c.Dropped {
+				continue
+			}
+			if td := datatype.DynamicTypeDefs[depElemOID(c.TypeOID)]; td != nil && (td.Type == 'r' || td.Type == 'm') {
+				emitTypeClosure(depElemOID(c.TypeOID))
+			}
+		}
 	}
 	var cols []string
 	for _, c := range tm.Columns {
@@ -179,7 +296,11 @@ func generateDDL(tm *engine.TableMeta) string {
 		s := "  " + engine.QuoteName(c.Name) + " " + colTypeSQL(tm, c)
 		// v1.0.63 修复（B-8）：COLLATE 必须紧跟类型名；此前 attcollation 完全不采集，
 		// `text COLLATE "C"` 之类回灌后落到库默认排序规则，比较/索引行为与原库不同。
-		if coll := catalog.CollationSQL(tm.DbDir, c.Collation, tm.PgVersion, tm.IsKB); coll != "" {
+		// v1.4.0（六审 N4）：--catalog-json 往返优先用 meta.json 持久化的限定名
+		//（单文件模式 DbDir 为空，CollationSQL 的目录查询恒空）。
+		if c.CollationName != "" {
+			s += " COLLATE " + c.CollationName
+		} else if coll := catalog.CollationSQL(tm.DbDir, c.Collation, tm.PgVersion, tm.IsKB); coll != "" {
 			s += coll
 		}
 		// v1.0.63 修复（B-8）：IDENTITY 列此前退化成普通列（无自增），
@@ -190,6 +311,14 @@ func generateDDL(tm *engine.TableMeta) string {
 		case "d":
 			s += " GENERATED BY DEFAULT AS IDENTITY"
 		}
+		if c.Identity != "" {
+			if options := catalog.IdentityOptionsFor(tm, c.AttNum); options != "" {
+				s += options
+			} else {
+				integrity.AddSkip(integrity.SkipEntry{Table: tm.FullName(), Schema: tm.Schema, RelKind: tm.RelKind,
+					Reason: "identity_options_unresolved", Detail: "IDENTITY 列 " + engine.QuoteName(c.Name) + " 的序列属性不可用，START/INCREMENT/MIN/MAX/CACHE/CYCLE 无法还原"})
+			}
+		}
 		// v1.0.65 修复（F4）：PG18 虚拟生成列（AttGenerated=='v'）不落盘，
 		// INSERT 列清单不含该列（heapfile.go buildFmtCtx/decodeFields 排除 'v'）。
 		// 若 DDL 保留 NOT NULL，每条 INSERT 都会报
@@ -199,6 +328,11 @@ func generateDDL(tm *engine.TableMeta) string {
 			s += " NOT NULL"
 		}
 		if c.AttGenerated == "v" {
+			integrity.AddSkip(integrity.SkipEntry{
+				Table: tm.FullName(), Schema: tm.Schema, RelKind: tm.RelKind,
+				Reason: "virtual_generated_unresolved",
+				Detail: fmt.Sprintf("虚拟生成列 %s 未落盘，DDL 已降级为普通可空列；生成表达式需按源库 pg_get_expr 重建", engine.QuoteName(c.Name)),
+			})
 			sb.WriteString("-- 注意: 表 " + tm.FullName() + " 的列 " + engine.QuoteName(c.Name) +
 				" 是虚拟生成列（GENERATED ... AS (...) VIRTUAL，PG18+），不落盘故数据未导出；" +
 				"已按普通列输出并剥离 NOT NULL 以免导入失败，导入完成后请按源库表达式重建" +
@@ -211,7 +345,27 @@ func generateDDL(tm *engine.TableMeta) string {
 		for _, p := range tm.PrimaryKey {
 			pks = append(pks, engine.QuoteName(p))
 		}
-		cols = append(cols, "  PRIMARY KEY ("+strings.Join(pks, ", ")+")")
+		pkSQL := "PRIMARY KEY (" + strings.Join(pks, ", ") + ")"
+		if pk := catalog.PrimaryKeyFor(tm); pk != nil {
+			if pk.Name != "" {
+				pkSQL = "CONSTRAINT " + ddl.ConstraintNameSQL(pk.Name) + " " + pkSQL
+			}
+			if pk.Deferrable {
+				pkSQL += " DEFERRABLE"
+				if pk.Deferred {
+					pkSQL += " INITIALLY DEFERRED"
+				} else {
+					pkSQL += " INITIALLY IMMEDIATE"
+				}
+			} else {
+				pkSQL += " NOT DEFERRABLE"
+			}
+		} else {
+			integrity.AddSkip(integrity.SkipEntry{Table: tm.FullName(), Schema: tm.Schema, RelKind: tm.RelKind,
+				Reason: "primary_key_metadata_unresolved",
+				Detail: "主键约束名与 DEFERRABLE/INITIALLY DEFERRED 语义未持久化；已按内联 PRIMARY KEY 输出，需重新导出 meta.json 或提供 --datadir"})
+		}
+		cols = append(cols, "  "+pkSQL)
 	}
 	// v1.0.52：分区子表 → PARTITION OF 语法（列结构自父表继承，PG 不允许带列清单）。
 	// 枚举/域/复合类型前置语句已输出（单表导出子表时仍需要）。
@@ -221,12 +375,16 @@ func generateDDL(tm *engine.TableMeta) string {
 		if pb := ddl.PartitionByClauseSelf(tm); pb != "" {
 			stmt += " " + pb // 多级分区：子表自身也是分区父表
 		}
-		return sb.String() + stmt + ";"
+		// v1.4.1：子表可能位于非默认 schema，且父表 DDL 不在同一输出流（直接
+		// --table-name 叶子）时，旧实现直接 return 漏了 CREATE SCHEMA 前缀，
+		// 空库回灌建子表即报 schema does not exist。
+		needSchema[tm.Schema] = true
+		return schemaDDLPrefix(needSchema) + sb.String() + stmt + ";"
 	}
 	// 分区子表但边界/父名无法还原 → 回退普通表（数据可正常导入），显式提示人工挂回
 	// v1.2.16：同时登记 integrity 跳过项并在 verdict 里判 fail —— 旧实现只写一行
 	// 注释，报告结论可能仍是 ok，回灌后分区语义静默丢失（回归报告 D2）。
-	if tm.PartBoundFail || (tm.PartParent != 0 && tm.PartParentQual == "") {
+	if tm.PartBoundFail || (tm.PartParent != 0 && (tm.PartParentQual == "" || tm.PartBound == "")) {
 		integrity.AddSkip(integrity.SkipEntry{
 			Table:   tm.FullName(),
 			Schema:  tm.Schema,
@@ -250,6 +408,13 @@ func generateDDL(tm *engine.TableMeta) string {
 		} else {
 			sb.WriteString("-- 注意: 分区键无法离线还原（表达式键或目录读取失败），已按普通表输出；" +
 				"回灌后需人工补 PARTITION BY 并重建分区\n")
+			// 与子表边界缺失同为结构语义丢失，复用已判 fail 的原因码，确保
+			// skipped 证据可审计且 verdict 不会把普通表降级误报为 ok。
+			integrity.AddSkip(integrity.SkipEntry{
+				Table: tm.FullName(), Schema: tm.Schema, RelKind: tm.RelKind,
+				Reason: "partition_bound_unresolved",
+				Detail: "分区父表 PARTITION BY 无法离线还原，已按普通表输出；回灌后需人工补分区键并重建分区",
+			})
 		}
 	}
 	// v1.0.63（B-8）：UNLOGGED 表此前按普通表输出（回灌后多出 WAL 开销、语义不符）
@@ -359,13 +524,27 @@ func emitDomainStmt(sb *strings.Builder, tm *engine.TableMeta, doid uint32) bool
 		// 离线还原" 同一风格）。同时会在收尾告警与 report 的 skipped[] 里出现。
 		sb.WriteString("-- 域 " + qualTypeName(tm, doid) +
 			" 的 DEFAULT 表达式无法离线还原，需人工补回（原 typdefaultbin 已留档）\n")
+		integrity.AddSkip(integrity.SkipEntry{Table: "domain:" + qualTypeName(tm, doid), Schema: catalog.TypeSchemaName(doid), RelKind: "d",
+			Reason: "domain_default_unresolved", Detail: "域 DEFAULT 表达式无法离线还原，DDL 已省略 DEFAULT"})
 	}
 	if td.NotNull {
 		s += " NOT NULL"
 	}
 	// v1.0.50：域 CHECK 约束还原（pg_constraint conbin 节点树反解，见 domain_check.go）。
 	// 全部成功 → 输出 CONSTRAINT name CHECK (expr)；部分/全部失败 → 人工提示注释。
-	dcs := ddl.DomainCheckSnapshot()[doid]
+	var dcs []ddl.DomainCheck
+	checksKnown := true
+	if tm.DbDir == "" {
+		var persisted map[string][]catalog.MetaDomainCheckJSON
+		persisted, checksKnown = catalog.CatalogDomainChecks()
+		for _, dc := range persisted[strconv.FormatUint(uint64(doid), 10)] {
+			dcs = append(dcs, ddl.DomainCheck{Name: dc.Name, Expr: dc.Expr})
+		}
+	} else {
+		checks := ddl.DomainCheckSnapshot()
+		checksKnown = checks != nil
+		dcs = checks[doid]
+	}
 	if len(dcs) > 0 {
 		var parts []string
 		var failed []string
@@ -382,11 +561,15 @@ func emitDomainStmt(sb *strings.Builder, tm *engine.TableMeta, doid uint32) bool
 		if len(failed) > 0 {
 			sb.WriteString("-- 注意: 域 " + typeDisplayName(tm, doid) +
 				" 的 CHECK 约束 [" + strings.Join(failed, ", ") + "] 表达式无法离线还原，需人工补回\n")
+			integrity.AddSkip(integrity.SkipEntry{Table: "domain:" + qualTypeName(tm, doid), Schema: catalog.TypeSchemaName(doid), RelKind: "d",
+				Reason: "check_constraint_undecoded", Detail: "域 CHECK 约束表达式无法离线还原：" + strings.Join(failed, ", ")})
 		}
-	} else if ddl.DomainCheckSnapshot() == nil {
-		// 目录缺失（无 pg_constraint 文件/布局读取失败）→ 保留旧提示；
-		// 目录已读但该域无 CHECK 行 → 域本无约束，不需要提示
+	} else if !checksKnown {
+		// 目录缺失（无 pg_constraint 文件/布局读取失败，或旧 catalog-json 未持久化
+		// 域 CHECK）→ 保留旧提示并登记 skip，不能把“未知”误当成“没有约束”。
 		sb.WriteString("-- 注意: 域 " + typeDisplayName(tm, doid) + " 的 CHECK 约束无法离线还原，需人工补回\n")
+		integrity.AddSkip(integrity.SkipEntry{Table: "domain:" + qualTypeName(tm, doid), Schema: catalog.TypeSchemaName(doid), RelKind: "d",
+			Reason: "check_constraint_undecoded", Detail: "域 CHECK 约束目录不可用或未随 catalog-json 持久化"})
 	}
 	sb.WriteString(wrapDuplicateGuard(s))
 	return true
@@ -407,11 +590,59 @@ func emitCompositeStmt(sb *strings.Builder, tm *engine.TableMeta, coid uint32) b
 	}
 	fs := make([]string, 0, len(attrs))
 	for _, a := range attrs {
+		if a == nil || a.AttIsDropped {
+			continue
+		}
 		fs = append(fs, "  "+engine.QuoteName(a.AttName)+" "+
 			colTypeSQL(tm, engine.ColumnDef{Name: a.AttName, TypeOID: a.AttTypID, TypMod: a.AttTypMod}))
 	}
+	if len(fs) == 0 {
+		return false
+	}
 	sb.WriteString(wrapDuplicateGuard("CREATE TYPE " + qualTypeName(tm, coid) + " AS (\n" +
 		strings.Join(fs, ",\n") + "\n)"))
+	return true
+}
+
+// emitRangeStmt：发射 CREATE TYPE ... AS RANGE（v1.4.4 十审 P2）。
+// SUBTYPE 必填；SUBTYPE_OPCLASS（非默认）/SUBTYPE_DIFF/CANONICAL/COLLATION 按
+// pg_range 反查 OID 还原。PG14+ 会随本语句自动生成对应 multirange，无需单独发射。
+// 返回是否真的写入（无 RangeDef / Subtype==0 时为 false）。
+func emitRangeStmt(sb *strings.Builder, tm *engine.TableMeta, roid uint32) bool {
+	rd, ok := datatype.DynamicRangeDefs[roid]
+	if !ok || rd.Subtype == 0 {
+		return false
+	}
+	clauses := []string{"SUBTYPE = " + baseTypeSQLName(tm, rd.Subtype)}
+	// 非默认 opclass 必须写出：省略会回退子类型默认 opclass，改变 GiST/排序语义。
+	// 默认 opclass 可省略（PG 自动选用）。datadir 模式经 pg_opclass 反查；
+	// catalog-json 模式无 pg_opclass 持久化时省略（子类型默认 opclass 兜底）。
+	if rd.Subopc != 0 && tm.DbDir != "" {
+		if opc, has := catalog.OpclassMapCached(tm.DbDir, tm.PgVersion, tm.IsKB)[rd.Subopc]; has && opc.Name != "" && !opc.Default {
+			nm := engine.QuoteName(opc.Name)
+			if opc.Schema != "" {
+				nm = engine.QuoteName(opc.Schema) + "." + nm
+			}
+			clauses = append(clauses, "SUBTYPE_OPCLASS = "+nm)
+		}
+	}
+	if rd.Subdiff != 0 {
+		if nm, has := datatype.RegProcSQLName(rd.Subdiff); has {
+			clauses = append(clauses, "SUBTYPE_DIFF = "+nm)
+		}
+	}
+	if rd.Canonical != 0 {
+		if nm, has := datatype.RegProcSQLName(rd.Canonical); has {
+			clauses = append(clauses, "CANONICAL = "+nm)
+		}
+	}
+	if rd.Collation != 0 {
+		if nm, has := datatype.RegCollSQLName(rd.Collation); has {
+			clauses = append(clauses, "COLLATION = "+nm)
+		}
+	}
+	sb.WriteString(wrapDuplicateGuard("CREATE TYPE " + qualTypeName(tm, roid) + " AS RANGE (\n  " +
+		strings.Join(clauses, ",\n  ") + "\n)"))
 	return true
 }
 
@@ -438,7 +669,25 @@ var builtinTypeNames = map[uint32]string{
 	1083: "time", 1114: "timestamp", 1184: "timestamptz", 1186: "interval",
 	1266: "timetz", 1560: "bit", 1562: "varbit", 1700: "numeric", 2950: "uuid",
 	3802: "jsonb", 22: "int2vector", 30: "oidvector", 7050: "pg_node_tree",
-	32:  "pg_ddl_command",
+	4659: "int16", 4660: "int16[]",
+	32: "pg_ddl_command",
+	// v1.3.0（五审项2）：补齐内置标量。此前只收数组（[]）漏标量本体，--catalog-json
+	// 单文件模式下 TypeNames 为空、builtinTypeNames 又查不到 → DDL 落 "oid:3904"
+	// 占位（int4range 实测）。OID 以下列 141 PG17 实测为准（SELECT oid,typname FROM pg_type），
+	// 其中 multirange 标量以 pg_type.typarray 反查核定（4532=nummultirange，非想当然）。
+	1033: "aclitem", 3642: "gtsvector",
+	600: "point", 601: "lseg", 602: "path", 603: "box", 604: "polygon",
+	628: "line", 718: "circle",
+	2202: "regprocedure", 2203: "regoper", 2204: "regoperator", 2205: "regclass",
+	2206: "regtype", 3734: "regconfig", 3769: "regdictionary", 4089: "regnamespace",
+	4096: "regrole", 4191: "regcollation",
+	2970: "txid_snapshot", 5038: "pg_snapshot",
+	3220: "pg_lsn", 5069: "xid8", 4072: "jsonpath",
+	3614: "tsvector", 3615: "tsquery",
+	3904: "int4range", 3906: "numrange", 3908: "tsrange", 3910: "tstzrange",
+	3912: "daterange", 3926: "int8range",
+	4451: "int4multirange", 4532: "nummultirange", 4533: "tsmultirange",
+	4534: "tstzmultirange", 4535: "datemultirange", 4536: "int8multirange",
 	210: "pg_type[]", 270: "pg_attribute[]", 271: "xid8[]", 272: "pg_proc[]",
 	273: "pg_class[]",
 	629: "line[]", 651: "cidr[]", 719: "circle[]", 791: "money[]",

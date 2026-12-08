@@ -55,12 +55,22 @@ func DecodeBytes(raw []byte) string {
 			return string(raw)
 		}
 		return utf8Fallback(raw)
-	case "gbk", "gb2312":
+	case "gbk":
 		// GBK 解码（双字节码表全覆盖 GBK 汉字区）
 		return gbkDecode(raw)
-	case "euc-cn":
-		// B4：EUC-CN(GB2312) 双字节区是 GBK 码表子集，用 GBK 解码无损
-		return gbkDecode(raw)
+	case "gb2312", "euc-cn":
+		// GB2312/EUC-CN 仅是 GBK 的子集，解码前必须拒绝 GBK 扩展码位。
+		if validGB2312(raw) {
+			return gbkDecode(raw)
+		}
+		n := 0
+		for _, c := range raw {
+			if c >= 0x80 {
+				n++
+			}
+		}
+		recordMultiByteInvalid(n)
+		return "\\x" + hex.EncodeToString(raw)
 	case "euc-jp", "euc-kr", "euc-tw", "euc-jis-2004", "mule-internal",
 		"sjis", "big5", "uhc", "johab", "shift-jis-2004":
 		// B4：暂无完整码表实现；告警一次 + hex 可逆输出（不静默损坏）
@@ -69,7 +79,10 @@ func DecodeBytes(raw []byte) string {
 		warnUnsupportedEnc.Do(func() {
 			logx.Logf("警告: 编码 %s 未实现解码，非 UTF-8 字节按 \\x hex 输出（字节可逆）", textEncoding)
 		})
-		if utf8.Valid(raw) {
+		// v1.4.2 修复（审计 P2-9）：未实现编码不得做 UTF-8 直通。BIG5 的 C2 A1
+		// 恰好是合法 UTF-8（"¡"），直通会静默输出错误字符。仅纯 ASCII（所有字节
+		// <0x80，任何 ASCII 兼容编码下语义一致）才允许直通，其余一律 \x 可逆输出。
+		if !hasHighByte(raw) {
 			return string(raw)
 		}
 		return "\\x" + hex.EncodeToString(raw)
@@ -95,6 +108,9 @@ func DecodeBytes(raw []byte) string {
 // 有字节没能按源编码解释，否则又是一次静默近似。
 var singleByteUndefBytes int64
 var singleByteUndefEnc sync.Map // 编码名 → 计数（用于告警时点名）
+// v1.4.7 修复（B3-4）：sync.Map 的 Load+Store 不是原子读改写，并行导出多个
+// worker 同时遇到未定义字节时会丢计数（告警里的每编码数量偏小）。加锁保护。
+var singleByteUndefEncMu sync.Mutex
 
 // singleByteToUTF8：按 [128]rune 码表解码单字节编码（0x80-0xFF 查表，ASCII 直通）。
 // 未定义字节回退 U+00XX 并计数，由 SingleByteUndefSummary 在导出收尾告警。
@@ -113,11 +129,13 @@ func singleByteToUTF8(raw []byte, encName string, tbl *[128]rune) string {
 			// 未定义字节 → U+00XX（与 latin-1 兜底同款，字节可逆）
 			out = append(out, 0xC0|c>>6, 0x80|c&0x3F)
 			atomic.AddInt64(&singleByteUndefBytes, 1)
+			singleByteUndefEncMu.Lock()
 			if v, ok := singleByteUndefEnc.Load(encName); ok {
 				singleByteUndefEnc.Store(encName, v.(int64)+1)
 			} else {
 				singleByteUndefEnc.Store(encName, int64(1))
 			}
+			singleByteUndefEncMu.Unlock()
 			continue
 		}
 		out = append(out, []byte(string(r))...)
@@ -126,21 +144,56 @@ func singleByteToUTF8(raw []byte, encName string, tbl *[128]rune) string {
 }
 
 // SingleByteUndefSummary：导出收尾汇总（无异常返回空串；调用后清零）。
-func SingleByteUndefSummary() string {
-	n := atomic.SwapInt64(&singleByteUndefBytes, 0)
+func SingleByteUndefSummary() string  { return singleByteUndefSummary(true) }
+func SingleByteUndefSnapshot() string { return singleByteUndefSummary(false) }
+
+func singleByteUndefSummary(reset bool) string {
+	n := atomic.LoadInt64(&singleByteUndefBytes)
+	if reset {
+		n = atomic.SwapInt64(&singleByteUndefBytes, 0)
+	}
 	if n == 0 {
 		return ""
 	}
 	var encs []string
+	if reset {
+		// 与 singleByteToUTF8 的计数锁互斥，避免收尾清点与并行 worker 丢/串计数
+		singleByteUndefEncMu.Lock()
+		defer singleByteUndefEncMu.Unlock()
+	}
 	singleByteUndefEnc.Range(func(k, v any) bool {
 		encs = append(encs, k.(string))
-		singleByteUndefEnc.Delete(k)
+		if reset {
+			singleByteUndefEnc.Delete(k)
+		}
 		return true
 	})
 	sort.Strings(encs)
 	return fmt.Sprintf("警告: %d 个字节在源库编码中被定义为未使用码位（编码: %s），"+
 		"已按 U+00XX 原样保留（字节可逆）；若目标库同为该编码，回灌这些字符会报"+
 		"「no equivalent」，请核对源数据是否本身含非法字节", n, strings.Join(encs, ", "))
+}
+
+var multiByteInvalidBytes int64
+
+func recordMultiByteInvalid(n int) {
+	if n > 0 {
+		atomic.AddInt64(&multiByteInvalidBytes, int64(n))
+	}
+}
+
+func MultiByteInvalidSummary() string  { return multiByteInvalidSummary(true) }
+func MultiByteInvalidSnapshot() string { return multiByteInvalidSummary(false) }
+
+func multiByteInvalidSummary(reset bool) string {
+	n := atomic.LoadInt64(&multiByteInvalidBytes)
+	if reset {
+		n = atomic.SwapInt64(&multiByteInvalidBytes, 0)
+	}
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf("警告: %d 个高位字节在源库多字节编码中非法或序列被截断，已按 U+00XX 保留；目标库若使用相同编码，对应字符无法等价回灌", n)
 }
 
 // latin1ToUTF8：每字节直接映射 U+0000-U+00FF
@@ -188,6 +241,7 @@ func utf8Fallback(raw []byte) string {
 			} else {
 				// 非法单字节 → U+00XX（latin-1，字节可逆）
 				out = append(out, 0xC0|c>>6, 0x80|c&0x3F)
+				recordMultiByteInvalid(1)
 			}
 			i++
 			continue
@@ -218,8 +272,10 @@ func NormalizeEncodingName(enc string) string {
 		return "utf-8"
 	case "latin1", "latin-1", "iso8859-1", "iso-8859-1", "latin_1", "sql_ascii", "sql-ascii":
 		return "latin1"
-	case "gbk", "gb2312", "936":
+	case "gbk", "936":
 		return "gbk"
+	case "gb2312":
+		return "gb2312"
 	case "gb18030":
 		return "gb18030"
 	// v1.2.6（P3）：补齐下划线别名（PG 服务端编码名的下划线拼写形式）
@@ -254,7 +310,7 @@ func NormalizeEncodingName(enc string) string {
 // supportedEncodings：DecodeBytes 明确处理的全部规范名（含"告警 + \x hex 可逆输出"
 // 的暂不支持多字节族——它们行为显式、不静默损坏，属于受支持范畴）。
 var supportedEncodings = map[string]bool{
-	"utf-8": true, "latin1": true, "gbk": true, "gb18030": true,
+	"utf-8": true, "latin1": true, "gbk": true, "gb2312": true, "gb18030": true,
 	"euc-cn": true, "euc-jp": true, "euc-kr": true, "euc-tw": true,
 	"euc-jis-2004": true, "shift-jis-2004": true, "mule-internal": true,
 	"sjis": true, "big5": true, "uhc": true, "johab": true,
@@ -272,6 +328,29 @@ var supportedEncodings = map[string]bool{
 // 调用方（cli 解析期）应显式报错而非静默兜底。
 func IsSupportedEncoding(enc string) bool {
 	return supportedEncodings[NormalizeEncodingName(enc)]
+}
+
+// validGB2312：严格校验 ASCII、GB2312 双字节图形符号/汉字区（A1-F7 × A1-FE）。
+// 同时要求 GBK 码表有映射，避免未定义码位进入 gbkDecode 的逐字节兜底。
+func validGB2312(raw []byte) bool {
+	for i := 0; i < len(raw); {
+		if raw[i] < 0x80 {
+			i++
+			continue
+		}
+		if i+1 >= len(raw) {
+			return false
+		}
+		hi, lo := raw[i], raw[i+1]
+		if hi < 0xA1 || hi > 0xF7 || lo < 0xA1 || lo > 0xFE {
+			return false
+		}
+		if _, ok := gbkMap[uint16(hi)<<8|uint16(lo)]; !ok {
+			return false
+		}
+		i += 2
+	}
+	return true
 }
 
 // gbkDecode：简易 GBK 双字节解码（含单字节 ASCII；无映射时按 latin-1 兜底）
@@ -294,6 +373,7 @@ func gbkDecode(raw []byte) string {
 			}
 		}
 		out = append(out, 0xC0|c>>6, 0x80|c&0x3F)
+		recordMultiByteInvalid(1)
 		i++
 	}
 	return string(out)
@@ -319,6 +399,7 @@ func decodeGB18030(raw []byte) string {
 		}
 		if i+1 >= len(raw) {
 			out = append(out, 0xC0|c>>6, 0x80|c&0x3F)
+			recordMultiByteInvalid(1)
 			i++
 			continue
 		}
@@ -338,6 +419,7 @@ func decodeGB18030(raw []byte) string {
 					out = append(out, c)
 				} else {
 					out = append(out, 0xC0|c>>6, 0x80|c&0x3F)
+					recordMultiByteInvalid(1)
 				}
 			}
 			break
@@ -374,6 +456,7 @@ func decodeGB18030(raw []byte) string {
 			continue
 		}
 		out = append(out, 0xC0|c>>6, 0x80|c&0x3F)
+		recordMultiByteInvalid(1)
 		i++
 	}
 	return string(out)
@@ -455,7 +538,7 @@ var EncodingIDToCodecKB = func() map[int]string {
 	m[35] = "gbk"     // GBK（上游 35=SJIS，金仓重排——v1.0.57 及之前误判为 sjis）
 	m[36] = "utf-8"   // UNICODE（金仓对 UTF8 的别名）
 	m[37] = "utf-8"   // UTF8MB4
-	m[38] = "euc-cn"  // GB2312（GBK 码表子集，DecodeBytes euc-cn 分支按 GBK 解码无损）
+	m[38] = "euc-cn"  // GB2312（DecodeBytes 先严格校验 GB2312，再按 GBK 码表解码）
 	m[39] = "gb18030" // GB18030（与上游编号巧合一致）
 	m[40] = "sjis"
 	m[41] = "big5"
@@ -492,12 +575,9 @@ func utf8SeqStats(buf []byte) (valid, total, seq int) {
 			i++ // GBK 首字节多落于此：非法 UTF8 首字节，跳过
 			continue
 		}
-		if i+need >= len(buf) {
-			break
-		}
 		ok := true
 		for j := 1; j <= need; j++ {
-			if buf[i+j] < 0x80 || buf[i+j] > 0xBF {
+			if i+j >= len(buf) || buf[i+j] < 0x80 || buf[i+j] > 0xBF {
 				ok = false
 				break
 			}
@@ -517,12 +597,16 @@ func utf8SeqStats(buf []byte) (valid, total, seq int) {
 			if b == 0xF4 && buf[i+1] > 0x8F {
 				ok = false
 			}
-			if ok {
-				valid++
-				seq++
-			}
 		}
-		i += need + 1
+		if ok {
+			valid++
+			seq++
+			i += need + 1
+		} else {
+			// v1.4.2（审计 P2-9）：非法序列只前移 1 字节重新同步，不能按整段长度
+			// 跳过——否则后续真正合法的 UTF-8 序列会被漏计，影响自动编码判定。
+			i++
+		}
 	}
 	return
 }

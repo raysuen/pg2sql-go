@@ -95,6 +95,41 @@ func TestB3WatermarkCountsUnknown(t *testing.T) {
 }
 
 // TestB3KingbaseSysControl：金仓用 sys_control，同样要能读到 nextXid。
+func TestClogWatermarkUsesWraparoundOrdering(t *testing.T) {
+	dd := t.TempDir()
+	const oldXid = uint32(0xfffffff0)
+	writeClogSeg(t, filepath.Join(dd, "pg_xact"), 0x0fff, map[uint32]int{oldXid: ClogAborted})
+	writeClogSeg(t, filepath.Join(dd, "pg_xact"), 0, map[uint32]int{
+		99:  ClogCommitted,
+		100: ClogAborted, // 诱饵：nextXid 本身尚未分配
+	})
+	writeControl(t, dd, "pg_control", 100)
+	c := NewClogReader(dd)
+	if got := c.Status(oldXid); got != ClogAborted {
+		t.Fatalf("回绕前的 XID 0xfffffff0 应读取段 0FFF 为 ABORTED, got %d", got)
+	}
+	if got := c.Status(99); got != ClogCommitted {
+		t.Fatalf("回绕后的已分配 XID 99 应正常判定, got %d", got)
+	}
+	for _, xid := range []uint32{100, 101, 0x80000000} {
+		if got := c.Status(xid); got != -1 {
+			t.Fatalf("未来 XID %d 必须不可判, got %d", xid, got)
+		}
+	}
+	// v1.4.3（六审 B3）：xid 0=InvalidTransactionId 不可判；Bootstrap/Frozen 仍已提交。
+	if got := c.Status(0); got != -1 {
+		t.Fatalf("xid 0 必须不可判, got %d", got)
+	}
+	for _, xid := range []uint32{1, 2} {
+		if got := c.Status(xid); got != ClogCommitted {
+			t.Fatalf("特殊 XID %d 必须保持 committed, got %d", xid, got)
+		}
+	}
+	if !TransactionIdPrecedes(oldXid, 100) || TransactionIdPrecedes(100, oldXid) || TransactionIdPrecedes(100, 100) {
+		t.Fatal("TransactionIdPrecedes 循环顺序/相等边界错误")
+	}
+}
+
 func TestB3KingbaseSysControl(t *testing.T) {
 	dd := t.TempDir()
 	writeClogSeg(t, filepath.Join(dd, "sys_xact"), 0, map[uint32]int{50: ClogAborted})

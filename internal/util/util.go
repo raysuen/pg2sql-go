@@ -5,7 +5,6 @@ package util
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -99,30 +98,34 @@ func ParseTZOffset(s string) (int64, bool) {
 		_, offSec := t.Zone()
 		return int64(offSec) * 1000000, true
 	}
-	// 兜底：无 DST 的常用区域（这些值全年恒定，可安全硬编码）
+	// 兜底：无 DST 的常用区域（这些值全年恒定，可安全硬编码）。
+	// v1.3.0（五审项5b）：偏移单位统一为**秒**。原表混用两种单位——
+	// Kolkata/Kathmandu 写的是秒（19800/20700），其余写的是小时（8/9/...），
+	// 出口统一 `v * 3600 * 1000000` 把 Kolkata 放大 3600 倍（+5:30 变 +3.26 年），
+	// mysql 模式 timestamp/7954 整体错位且不报错。现全部写秒，出口只乘 1e6 转微秒。
 	known := map[string]int64{
 		"UTC": 0, "GMT": 0, "Etc/UTC": 0, "Etc/GMT": 0,
-		"Asia/Shanghai": 8, "Asia/Singapore": 8, "Asia/Hong_Kong": 8, "Asia/Taipei": 8,
-		"Asia/Manila": 8, "Asia/Perth": 8, "Asia/Macau": 8,
-		"Asia/Tokyo": 9, "Asia/Seoul": 9, "Asia/Yakutsk": 9,
+		"Asia/Shanghai": 8 * 3600, "Asia/Singapore": 8 * 3600, "Asia/Hong_Kong": 8 * 3600, "Asia/Taipei": 8 * 3600,
+		"Asia/Manila": 8 * 3600, "Asia/Perth": 8 * 3600, "Asia/Macau": 8 * 3600,
+		"Asia/Tokyo": 9 * 3600, "Asia/Seoul": 9 * 3600, "Asia/Yakutsk": 9 * 3600,
 		"Asia/Kolkata": 5*3600 + 30*60, "Asia/Kathmandu": 5*3600 + 45*60,
-		"Asia/Jakarta": 7, "Asia/Bangkok": 7, "Asia/Ho_Chi_Minh": 7, "Asia/Vientiane": 7,
-		"Asia/Dubai": 4, "Asia/Riyadh": 3, "Europe/Moscow": 3,
-		"America/Sao_Paulo": -3, "Australia/Brisbane": 10, "Australia/Perth": 8,
-		"Pacific/Honolulu": -10,
+		"Asia/Jakarta": 7 * 3600, "Asia/Bangkok": 7 * 3600, "Asia/Ho_Chi_Minh": 7 * 3600, "Asia/Vientiane": 7 * 3600,
+		"Asia/Dubai": 4 * 3600, "Asia/Riyadh": 3 * 3600, "Europe/Moscow": 3 * 3600,
+		"America/Sao_Paulo": -3 * 3600, "Australia/Brisbane": 10 * 3600, "Australia/Perth": 8 * 3600,
+		"Pacific/Honolulu": -10 * 3600,
 	}
 	if v, ok := known[s]; ok {
-		return v * 3600 * 1000000, true
+		return v * 1000000, true
 	}
 	// 兜底（含夏令时的区域，取值按标准时；缺 tzdata 时最多差 1 小时，
 	// 比直接判定"无法解析"更有用，故保留但不再优先于 zoneinfo）
 	dstFallback := map[string]int64{
-		"Europe/London": 0, "Europe/Paris": 1, "Europe/Berlin": 1, "Europe/Rome": 1,
-		"America/New_York": -5, "America/Chicago": -6, "America/Denver": -7,
-		"America/Los_Angeles": -8, "Australia/Sydney": 10, "Pacific/Auckland": 12,
+		"Europe/London": 0, "Europe/Paris": 1 * 3600, "Europe/Berlin": 1 * 3600, "Europe/Rome": 1 * 3600,
+		"America/New_York": -5 * 3600, "America/Chicago": -6 * 3600, "America/Denver": -7 * 3600,
+		"America/Los_Angeles": -8 * 3600, "Australia/Sydney": 10 * 3600, "Pacific/Auckland": 12 * 3600,
 	}
 	if v, ok := dstFallback[s]; ok {
-		return v * 3600 * 1000000, true
+		return v * 1000000, true
 	}
 	return 0, false
 }
@@ -161,32 +164,190 @@ func ParseConfTimezone(dbDir string) (int64, bool) {
 	return 0, false
 }
 
-// lastTimezoneInFile 取文件中最后一个可解析的 timezone 赋值（后值覆盖前值），
-// 注释行（# 开头）与非 timezone 参数（如 log_timezone）不参与匹配。
+// lastTimezoneInFile 取配置展开后最后一个可解析的 timezone 赋值（后值覆盖前值）。
 func lastTimezoneInFile(path string) (int64, bool) {
-	name, ok := lastTimezoneNameInFile(path)
+	s := timezoneConfScanner{active: make(map[string]bool), validate: ParseTZOffset}
+	name, ok := s.walk(path, 0)
 	if !ok {
 		return 0, false
 	}
 	return ParseTZOffset(name)
 }
 
-// lastTimezoneNameInFile 取文件中最后一个 timezone 赋值的原始字符串（不做偏移解析）。
+// lastTimezoneNameInFile 取配置展开后最后一个有效 timezone 赋值的原始名称。
+// 名称保持原样以加载完整时区规则，只用 ParseTZOffset 验证其有效性。
+// include/include_if_exists/include_dir 按出现位置展开，被包含文件中的赋值参与覆盖顺序。
 // v1.1.1：用于按 IANA 时区名加载完整时区规则（历史 LMT/DST 偏移），
 // 固定偏移在 1901 年前与 1986-1991 中国夏令时期间会差 1 小时以内。
 func lastTimezoneNameInFile(path string) (string, bool) {
-	data, err := os.ReadFile(path)
+	s := timezoneConfScanner{active: make(map[string]bool), validate: ParseTZOffset}
+	return s.walk(path, 0)
+}
+
+const maxConfIncludeDepth = 32
+
+// timezoneConfScanner 只跟踪 timezone；active 用于符号链接归一后的循环检测。
+// validate 非 nil 时只接受可解析的时区，避免末尾无效赋值遮蔽此前的有效值。
+type timezoneConfScanner struct {
+	active   map[string]bool
+	validate func(string) (int64, bool)
+}
+
+func (s *timezoneConfScanner) walk(path string, depth int) (string, bool) {
+	if depth > maxConfIncludeDepth {
+		return "", false
+	}
+	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", false
 	}
-	re := regexp.MustCompile(`(?mi)^[ \t]*timezone[ \t]*=[ \t]*['"]?([^'"#\r\n]+)['"]?`)
-	ms := re.FindAllSubmatch(data, -1)
-	for i := len(ms) - 1; i >= 0; i-- {
-		v := strings.TrimSpace(string(ms[i][1]))
-		v = strings.TrimRight(v, " \t'\"")
-		if v != "" {
-			return v, true
+	canonical, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", false
+	}
+	if s.active[canonical] {
+		return "", false
+	}
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		return "", false
+	}
+	s.active[canonical] = true
+	defer delete(s.active, canonical)
+
+	var latest string
+	found := false
+	for _, line := range strings.Split(string(data), "\n") {
+		key, value, ok := parseConfAssignment(line)
+		if !ok {
+			continue
 		}
+		switch key {
+		case "timezone":
+			if s.validate == nil {
+				latest, found = value, true
+			} else if _, valid := s.validate(value); valid {
+				latest, found = value, true
+			}
+		case "include", "include_if_exists", "include_dir":
+			includePath := value
+			if !filepath.IsAbs(includePath) {
+				includePath = filepath.Join(filepath.Dir(abs), includePath)
+			}
+			if key == "include_dir" {
+				// 目录形式等价于目录/*；通配符形式按 PostgreSQL 规则过滤。
+				if fi, err := os.Stat(includePath); err == nil && fi.IsDir() {
+					includePath = filepath.Join(includePath, "*")
+				}
+				// filepath.Glob 按字典序返回；PG 同样按文件名排序处理通配符。
+				matches, err := filepath.Glob(includePath)
+				if err != nil {
+					continue
+				}
+				for _, match := range matches {
+					name := filepath.Base(match)
+					// PG include_dir 忽略隐藏文件，并且只纳入 .conf 后缀；
+					// 通配符可以缩小匹配范围，但不能绕过这两条规则。
+					if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".conf") {
+						continue
+					}
+					fi, err := os.Stat(match)
+					if err != nil || !fi.Mode().IsRegular() {
+						continue
+					}
+					if v, ok := s.walk(match, depth+1); ok {
+						latest, found = v, true
+					}
+				}
+			} else if v, ok := s.walk(includePath, depth+1); ok {
+				latest, found = v, true
+			}
+		}
+	}
+	return latest, found
+}
+
+// parseConfAssignment 去除引号外注释并拆出 parameter [=] value。
+// PG 配置行的等号可省略；值支持单/双引号、引号内 #、doubled quote 与反斜杠转义。
+func parseConfAssignment(line string) (string, string, bool) {
+	var quote byte
+	escaped := false
+	end := len(line)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if c == '\\' {
+				escaped = true
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '#':
+			end = i
+		}
+		if end != len(line) {
+			break
+		}
+	}
+	if quote != 0 {
+		return "", "", false
+	}
+	line = strings.TrimSpace(line[:end])
+	if line == "" {
+		return "", "", false
+	}
+	sep := strings.IndexAny(line, "= \t\r")
+	if sep < 0 {
+		return "", "", false
+	}
+	key := strings.ToLower(line[:sep])
+	valueText := strings.TrimSpace(line[sep:])
+	if strings.HasPrefix(valueText, "=") {
+		valueText = strings.TrimSpace(valueText[1:])
+	}
+	value, ok := parseConfValue(valueText)
+	if !ok || value == "" {
+		return "", "", false
+	}
+	return key, value, true
+}
+
+func parseConfValue(value string) (string, bool) {
+	if value == "" {
+		return "", false
+	}
+	if value[0] != '\'' && value[0] != '"' {
+		return value, true
+	}
+	quote := value[0]
+	var out strings.Builder
+	for i := 1; i < len(value); i++ {
+		c := value[i]
+		if c == '\\' && i+1 < len(value) {
+			i++
+			out.WriteByte(value[i])
+			continue
+		}
+		if c == quote {
+			if i+1 < len(value) && value[i+1] == quote {
+				out.WriteByte(quote)
+				i++
+				continue
+			}
+			if strings.TrimSpace(value[i+1:]) != "" {
+				return "", false
+			}
+			return out.String(), true
+		}
+		out.WriteByte(c)
 	}
 	return "", false
 }

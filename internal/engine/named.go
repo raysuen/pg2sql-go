@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"pg2sql/internal/datatype"
 	"sort"
+	"strconv"
 )
 
 // NamedCol：带名字的列布局（从 pg_attribute 实时读取，版本感知）
@@ -47,8 +48,7 @@ func NamedTableLayout(dbDir string, relOID uint32, version int, isKB bool) []Nam
 	return cols
 }
 
-// ParseNamedTuple：按命名布局提取行字段（支持 oid 系统列在行首的 hasoids 表）。
-// hasOID=true 时行数据自 tHoff 起为 oid(4B) + 用户列；null 位图仅覆盖用户列。
+// ParseNamedTuple 按命名布局提取字段，并区分隐式 OID 前缀和物理 OID 列。
 func ParseNamedTuple(tup *HeapTuple, cols []NamedCol, hasOID bool, skipOIDMeta bool) (map[string][]byte, uint32) {
 	raw := tup.Raw
 	nraw := len(raw)
@@ -57,17 +57,23 @@ func ParseNamedTuple(tup *HeapTuple, cols []NamedCol, hasOID bool, skipOIDMeta b
 	var oid uint32
 	pos := 0
 	base := tup.THoff
+	physicalOID := false
+	for _, item := range cols {
+		if !skipOIDMeta && item.AttNum == 1 && (item.Name == "oid" || item.Name == "xoid") {
+			physicalOID = true
+			break
+		}
+	}
 	if hasOID {
 		if base+4 <= nraw {
 			oid = datatype.U32(raw, base)
 		}
-		pos = 4
+		if !physicalOID {
+			pos = 4
+		}
 	}
 	for _, item := range cols {
 		align := datatype.LayoutAlign(item.AttLen, item.AttAlign)
-		// PG 标准 hasoids 表：pg_attribute 中 oid 系统列（attnum=1）为元数据行，
-		// 数据区已在行首单独读取，必须跳过否则后续列整体错位 4B。
-		// 金仓（isKB）hasoids 语义不同，不跳过。
 		if skipOIDMeta && hasOID && item.AttNum == 1 && (item.Name == "oid" || item.Name == "xoid") {
 			continue
 		}
@@ -159,6 +165,22 @@ func FInt64(f map[string][]byte, name string) int64 {
 		return 0
 	}
 	return int64(binary.LittleEndian.Uint64(b))
+}
+
+// FIntText 读取 int8 或 Kingbase int16 定长整数字面量。
+func FIntText(f map[string][]byte, name string) (string, bool) {
+	b, ok := f[name]
+	if !ok {
+		return "", false
+	}
+	switch len(b) {
+	case 8:
+		return strconv.FormatInt(int64(binary.LittleEndian.Uint64(b)), 10), true
+	case 16:
+		return datatype.DecodeInt16KB(b), true
+	default:
+		return "", false
+	}
 }
 
 // FInt32：读取 int4 定长列（有符号）
