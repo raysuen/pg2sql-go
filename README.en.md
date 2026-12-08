@@ -1,4 +1,4 @@
-# pg2sql v1.4.6
+# pg2sql v1.4.7
 
 **Language: [中文](README.md) | English**
 
@@ -455,7 +455,7 @@ Since v1.0.39 two binary families are released — **free** and **TDE (paid)** �
 | Build | `go build ./cmd/pg2sql` | `go build -tags tde ./cmd/pg2sql` |
 | `--enckey` / `--wallet-password` / `--wallet-dir` | Not recognized (error points at the TDE build) | Fully supported |
 | TDE code in the binary | **Stripped at compile time** (strings: 0 hits, cannot be extracted) | Contains SM4-ECB/SM3 implementations |
-| `--version` / `--help` | `pg2sql 1.4.6` / no TDE options | `pg2sql 1.4.6 (TDE)` / 3 TDE options |
+| `--version` / `--help` | `pg2sql 1.4.7` / no TDE options | `pg2sql 1.4.7 (TDE)` / 3 TDE options |
 | Export features | Identical to the TDE build (minus decryption) | Identical to the free build (plus decryption) |
 
 - Package naming: free `pg2sql-<version>-<platform>/`, TDE `pg2sql-<version>-tde-<platform>/` (both extract to `binary + docs/USER_GUIDE.md`).
@@ -465,6 +465,8 @@ Since v1.0.39 two binary families are released — **free** and **TDE (paid)** �
 Data-plane regression assets: `pgbuild/reg_pg_129_serial.sh` (66 PG checks), `pgbuild/reg_kb_130.sh` (25 Kingbase checks); parameter plane: `pgbuild/test_params_pg.sh` (20 assertions), `pgbuild/test_params_kb.sh` (26-27 assertions), `pgbuild/reg_params_all.sh` (full-version scheduler); big-table + tablespace suite: `pgbuild/reg_bigts.sh`.
 
 ## Changelog
+
+- **v1.4.7**: **fourteenth audit fix release (data-export track B1-B7, patch +0.0.1)**. (1) Decode fail-closed (B2b-3): corrupt path/polygon/inet/cidr payloads and short macaddr/macaddr8 no longer decode to an empty string silently; they degrade to `\x` hex with counters/warnings; knownVarlenaOIDs now includes path/polygon/macaddr/macaddr8. (2) Reverse parsing and DDL fidelity: NULLTEST (IS NULL) operands in CHECK expressions are parenthesized per NOT/AND/OR precedence (B3-1); ARRAY[...] syntax and CONST array defaults are restored (B3-2); bit/varbit regain B'...' constants and length typmods (B3-3); batch-mode CHECK blocks use a dynamic dollar-quote tag, eliminating collisions with `$pg2sql$` (B5-1). (3) Concurrency: the single-byte undefined-encoding counter increments under a mutex instead of a non-atomic read-modify-write (B3-4, race-verified). (4) jsonb: top-level scalar containers are detected bit-wise (JB_FSCALAR|JB_FARRAY, PG18 on-disk form 0x50000001), fixing '1'/'true'/"s"/1.5 scalar defaults degrading to whole-value `\x`; jsonb[] scalar-element defaults recover accordingly (B3-5; proven with PG18.7 pageinspect raw bytes and a zero-EXCEPT reload both ways). free/TDE tests, race (changed packages), vet and gofmt all green; the full-version Docker regression follows, results archived separately (see regression/).
 
 - **v1.4.6**: **twelfth/thirteenth audit fix release (patch +0.0.1)**. (1) Visibility and chunking: aborted-insert xmin residue rechecked via CLOG; multixact members with xid 0 are unresolved; TOAST chunk fallback strides by the real THoff; multiple hint-less tuples on one page count as one bad page; page-size switches clear multixact caches under lock. (2) TDE failure-closed and exportability: empty/fully-deleted tables warn with "insufficient evidence" instead of a hard key mismatch; HOT-chain tuples accept HEAP_ONLY/HOT_UPDATED masks; LP_REDIRECT after vacuum is validated by line-pointer OffsetNumber (1-based) instead of byte offset — fixes encrypted tables becoming unexportable after update+vacuum (reproduced on Kingbase V9R2); a wallet failure no longer vetoes a successful `--enckey` fallback. (3) DDL/catalog: PG11+ INCLUDE non-key columns restored in DDL; missing CREATE TABLE and missing primary-key metadata surface as substantive-missing/structural-degradation warnings; catalog warnings append instead of overwrite. (4) Export/report/scripts: function/domain/virtual-column/decode-degradation skips no longer veto the filtered-empty-export fail verdict; .ddl files commit only after a successful data scan (no leftovers on failure); filenames with single quotes are escaped correctly in \copy and -f scripts. Closed by the 60-case full-version Docker regression (50 PASS / 10 BLOCKED / 0 FAIL; see regression/final-report.md); repackages the six free/TDE x x86_64/aarch64/src distributions. free/TDE tests, race, vet and gofmt all green.
 

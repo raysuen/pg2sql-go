@@ -1,4 +1,4 @@
-# pg2sql 用户手册 v1.4.6
+# pg2sql 用户手册 v1.4.7
 
 > PostgreSQL / KingbaseES 堆文件离线解析导出工具（Go 版）
 > 作者：raysuen · License：MIT
@@ -1203,7 +1203,7 @@ v1.0.39 起发布**免费版**与 **TDE 付费版**两个二进制系列（编�
 | 构建 | `go build ./cmd/pg2sql` | `go build -tags tde ./cmd/pg2sql` |
 | `--enckey` / `--wallet-password` / `--wallet-dir` | 不识别（报错提示 TDE 版） | 完整支持 |
 | 二进制内 TDE 代码 | 编译期剔除（strings 0 命中） | 含 SM4-ECB/SM3 国密实现 |
-| `--version` / `--help` | `pg2sql 1.4.6` / 无 TDE 参数 | `pg2sql 1.4.6 (TDE)` / 含 3 个 TDE 参数 |
+| `--version` / `--help` | `pg2sql 1.4.7` / 无 TDE 参数 | `pg2sql 1.4.7 (TDE)` / 含 3 个 TDE 参数 |
 
 - 发布包命名：免费版 `pg2sql-<版本>-<平台>/`，TDE 版 `pg2sql-<版本>-tde-<平台>/`（解压结构均为 `二进制 + docs/USER_GUIDE.md`）。
 - 源码包：免费版源码不含 `tde/` 目录（`go build ./cmd/pg2sql` 直接可编）；TDE 版源码含 `tde/` 目录（`go build -tags tde ./cmd/pg2sql`）。
@@ -1211,11 +1211,13 @@ v1.0.39 起发布**免费版**与 **TDE 付费版**两个二进制系列（编�
 
 ---
 
-*本手册对应 v1.4.6；每次版本变更随 README 更新记录同步。*
+*本手册对应 v1.4.7；每次版本变更随 README 更新记录同步。*
 
 ---
 
-## 更新日志（v1.0.43 - v1.4.6）
+## 更新日志（v1.0.43 - v1.4.7）
+
+- **v1.4.7**：**第十四轮数据导出专项（B1-B7）审计修复版（补丁 +0.0.1）**。① 解码失败关闭（B2b-3）：损坏的 path/polygon/inet/cidr 与短 macaddr/macaddr8 改输出 `\x` hex 原文并计数告警（不再静默空串）。② 反解/DDL：CHECK 中 IS NULL 按 NOT/AND/OR 优先级补括号（B3-1）；ARRAY[...] 与 CONST 数组默认值恢复（B3-2）；bit/varbit 恢复 B'...' 位串与位数（B3-3）；批量 CHECK 的 DO 块动态 dollar quote（B5-1）；单字节未定义编码计数改互斥（B3-4）。③ jsonb 顶层标量容器按位判定解码，修复 '1'/'true'/"s"/1.5 默认值退化 `\x`、jsonb[] 标量数组默认值随之恢复（B3-5，PG18.7 实字节取证 + 回灌 EXCEPT 0）。free/TDE 测试、改动包 race、vet、gofmt 全绿；重打六包；全版本回归随后执行。
 
 - **v1.4.6**：**第十二/十三轮审计修复版（补丁 +0.0.1）**。① 可见性与分块：CLOG 已回滚插入事务的 aborted 残留 xmin 复核、multixact 零 xid 成员判未决、TOAST 分块扫描按真实 THoff 步进、同页多个无 hint 元组只记一次坏页、CLOG 页大小切换清空 multixact 缓存。② TDE：空表/全删表返回"证据不足"告警而非错密钥硬失败；HOT 更新链元组接受合法掩码；vacuum 后 LP_REDIRECT 按行指针偏移号校验（修复 update+vacuum 加密表无法导出，金仓 V9R2 实库复现）；`--enckey` 已成功时钱包错误不再否决导出。③ DDL/目录：INCLUDE 索引非键列 DDL 恢复、缺 CREATE TABLE 与主键元数据缺失按实质缺表/结构降级告警。④ 导出/报告/脚本：函数/域/虚拟列/解码降级不再否决"过滤后空导出"的 fail 判定；.ddl 延迟落定（失败无残留）；含单引号文件名在 \copy 与 -f 脚本中正确转义。以 60 组全版本全功能 Docker 回归闭合（50 PASS / 10 BLOCKED / 0 FAIL）；重打六包。free/TDE 测试、race、vet、gofmt 全绿。
 

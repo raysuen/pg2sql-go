@@ -1,4 +1,4 @@
-# pg2sql v1.4.6
+# pg2sql v1.4.7
 
 **语言：中文 | [English](README.en.md)**
 
@@ -456,7 +456,7 @@ v1.0.39 起发布**免费版**与 **TDE 付费版**两个二进制系列（编�
 | 构建 | `go build ./cmd/pg2sql` | `go build -tags tde ./cmd/pg2sql` |
 | `--enckey` / `--wallet-password` / `--wallet-dir` | 不识别（报错提示 TDE 版） | 完整支持 |
 | 二进制内 TDE 代码 | **编译期剔除**（strings 0 命中，无法提取破解） | 含 SM4-ECB/SM3 国密实现 |
-| `--version` / `--help` | `pg2sql 1.4.6` / 无 TDE 参数 | `pg2sql 1.4.6 (TDE)` / 含 3 个 TDE 参数 |
+| `--version` / `--help` | `pg2sql 1.4.7` / 无 TDE 参数 | `pg2sql 1.4.7 (TDE)` / 含 3 个 TDE 参数 |
 | 导出功能 | 与 TDE 版完全一致（不含解密） | 与免费版完全一致（含解密） |
 
 - 发布包命名：免费版 `pg2sql-<版本>-<平台>/`，TDE 版 `pg2sql-<版本>-tde-<平台>/`（解压结构均为 `二进制 + docs/USER_GUIDE.md`）。
@@ -466,6 +466,8 @@ v1.0.39 起发布**免费版**与 **TDE 付费版**两个二进制系列（编�
 数据面回归资产：`pgbuild/reg_pg_129_serial.sh`（PG 66 项）、`pgbuild/reg_kb_130.sh`（金仓 25 项）；参数面：`pgbuild/test_params_pg.sh`（20 断言）、`pgbuild/test_params_kb.sh`（26-27 断言）、`pgbuild/reg_params_all.sh`（全版本调度）；大表+表空间专项：`pgbuild/reg_bigts.sh`。
 
 ## 更新记录
+
+- **v1.4.7**：**第十四轮数据导出专项（B1-B7）审计修复版（补丁 +0.0.1）**。① 解码失败关闭（B2b-3）：损坏的 path/polygon/inet/cidr 载荷与短 macaddr/macaddr8 不再静默输出空串，统一降级为 `\x` hex 原文并计数告警（回灌可诊断）；knownVarlenaOIDs 补齐 path/polygon/macaddr/macaddr8。② 反解与 DDL 保真：CHECK 中 NULLTEST（IS NULL）按 NOT/AND/OR 优先级补括号（B3-1）；ARRAY[...] 语法与 CONST 数组默认值恢复输出（B3-2）；bit/varbit 恢复 B'...' 位串常量与位数 typmod（B3-3）；批量模式 CHECK 的 DO 块改用动态 dollar quote，消除字面量撞 $pg2sql$ 标签（B5-1）。③ 并发正确性：单字节未定义编码计数改为互斥累加（B3-4，race 验证）。④ jsonb：顶层标量容器按位判定（JB_FSCALAR|JB_FARRAY，PG18 磁盘格式 0x50000001），修复 '1'/'true'/"s"/1.5 等标量默认值整值退化为 `\x`、jsonb[] 标量元素默认值随之恢复（B3-5；PG18.7 pageinspect 实字节取证，夹具回灌双向 EXCEPT 0）。free/TDE 测试、改动包 race、vet、gofmt 全绿；全版本 Docker 回归随后执行，结果另行归档（见 regression/）。
 
 - **v1.4.6**：**第十二/十三轮审计修复版（补丁 +0.0.1）**。① 可见性与分块：CLOG 已回滚插入事务的 aborted 残留 xmin 复核（不再误判活元组）、multixact 零 xid 成员判未决、TOAST 分块扫描回退按真实 THoff 步进、同页多个无 hint 元组只记一次坏页、CLOG 页大小切换清空 multixact 缓存（持锁）。② TDE 失败关闭与可导出性：空表/全删表返回"证据不足"告警而非错密钥硬失败；HOT 更新链元组接受 HEAP_ONLY/HOT_UPDATED 等合法掩码；vacuum 后 LP_REDIRECT 按行指针偏移号（1 起）校验，修复 update+vacuum 加密表整页被拒无法导出（金仓 V9R2 实库复现）；`--enckey` 已成功时钱包错误不再否决导出。③ DDL/目录：PG11+ INCLUDE 索引非键列 DDL 恢复、缺 CREATE TABLE 与主键元数据缺失按实质缺表/结构降级告警、目录告警追加不覆盖。④ 导出/报告/脚本：函数/域/虚拟列/解码降级不再否决"过滤后空导出"的 fail 判定；.ddl 延迟到数据扫描成功后再落定（失败无残留）；文件名含单引号时 \copy 与 -f 脚本正确转义。以 60 组全版本全功能 Docker 回归闭合（50 PASS / 10 BLOCKED / 0 FAIL，见 regression/final-report.md）；重打 free/TDE × x86_64/aarch64/src 六包。free/TDE 测试、race、vet、gofmt 全绿。
 
